@@ -1,0 +1,16 @@
+[Unit]
+Description=brain — keep the local search index fresh
+After=ollama.service
+Wants=ollama.service
+
+[Service]
+ExecStart=%h/.local/bin/brain watch
+# Low priority: never compete with what you're doing.
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -18,9 +18,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db
+from . import config, db
 from .chunker import Chunk, chunk
-from .config import DATA_DIR, Config
+from .config import Config
 from .extract import extract, file_type
 from .models.embedder import Embedder
 
@@ -66,7 +66,7 @@ def _file_excluded(name: str, patterns: list[str]) -> bool:
 def wanted(path: Path, root: Path, cfg: Config) -> bool:
     """Is this file (under `root`) indexable per type support, `types` and `exclude`?"""
     ft = file_type(path)
-    if not ft or (cfg.types and ft not in cfg.types):
+    if not ft or (cfg.types and ft not in cfg.types) or (ft == "image" and not cfg.ocr):
         return False
     *dirs, name = path.relative_to(root).parts
     return not any(_dir_excluded(d, cfg.exclude) for d in dirs) and not _file_excluded(name, cfg.exclude)
@@ -101,7 +101,8 @@ def file_hash(path: Path) -> str:
 class Lock:
     """One indexer at a time (CLI `index` vs the watcher)."""
 
-    def __init__(self, path: Path = DATA_DIR / "index.lock"):
+    def __init__(self, path: Path | None = None):
+        path = path or config.DATA_DIR / "index.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         self.f = path.open("w")
 
@@ -168,16 +169,23 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
                 known[p] = r
     stats.scanned = len(found)
 
+    # OCR just enabled: retry files that previously yielded no text (scanned PDFs, images)
+    retry_empty: set[int] = set()
+    if cfg.ocr and db.get_meta(conn, "ocr") != "on":
+        retry_empty = {r[0] for r in conn.execute(
+            "SELECT id FROM files f WHERE type IN ('pdf', 'image') AND NOT EXISTS "
+            "(SELECT 1 FROM chunks c WHERE c.file_id = f.id)")}
     gone = {p: r for p, r in known.items() if p not in found}
     gone_by_hash = {r["hash"]: r for r in gone.values()}
     jobs: list[Job] = []
     for p, st in sorted(found.items()):
         row = known.get(p)
-        if row and row["mtime"] == st.st_mtime and row["size"] == st.st_size:
+        retry = row is not None and row["id"] in retry_empty
+        if row and not retry and row["mtime"] == st.st_mtime and row["size"] == st.st_size:
             stats.unchanged += 1
             continue
         h = file_hash(p)
-        if row and row["hash"] == h:  # touched but same content
+        if row and not retry and row["hash"] == h:  # touched but same content
             conn.execute("UPDATE files SET mtime=?, size=? WHERE id=?", (st.st_mtime, st.st_size, row["id"]))
             stats.unchanged += 1
             continue
@@ -191,7 +199,7 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
         if on_extract:
             on_extract(p)
         try:
-            chunks = chunk(extract(p))
+            chunks = chunk(extract(p, ocr=cfg.ocr))
             err = None
         except Exception as e:  # corrupt/encrypted/unsupported content: record, don't retry until it changes
             chunks, err = [], f"{type(e).__name__}: {e}"
@@ -201,6 +209,8 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
     for p, row in gone.items():
         db.delete_file(conn, row["id"])
         stats.deleted += 1
+    if cfg.ocr and paths is None:
+        db.set_meta(conn, "ocr", "on")
     conn.commit()
     return jobs
 

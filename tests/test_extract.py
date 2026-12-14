@@ -1,3 +1,7 @@
+import shutil
+
+import pytest
+
 from brain.extract import extract, file_type, format_location
 
 
@@ -62,7 +66,25 @@ def test_ipynb_cells(docs):
 def test_file_types_and_locations(tmp_path):
     assert file_type(tmp_path / "a.PDF") == "pdf"
     assert file_type(tmp_path / "a.rs") == "code"
-    assert file_type(tmp_path / "a.png") is None
+    assert file_type(tmp_path / "a.png") == "image"  # indexed only when ocr = true
+    assert file_type(tmp_path / "a.gif") is None
     assert format_location("page", 42, 42) == "p. 42"
     assert format_location("line", 10, 40) == "lines 10–40"
     assert format_location("slide", 7, 7) == "slide 7"
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="tesseract not installed")
+def test_ocr_scanned_pdf_page(tmp_path):
+    import pymupdf
+
+    # render text to an image, then make a PDF that contains only that image (a "scan")
+    src = pymupdf.open()
+    src.new_page().insert_text((72, 120), "Integration by parts formula", fontsize=28)
+    png = src[0].get_pixmap(dpi=150).tobytes("png")
+    scan = pymupdf.open()
+    scan.new_page().insert_image(scan[0].rect, stream=png)
+    scan.save(tmp_path / "scan.pdf")
+
+    assert extract(tmp_path / "scan.pdf") == []  # no text layer
+    (seg,) = extract(tmp_path / "scan.pdf", ocr=True)
+    assert "Integration by parts" in seg.text and seg.start == 1

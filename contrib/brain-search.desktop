@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Brain Search
+Comment=Search your notes and open at the exact page
+Exec=brain-walker
+Icon=system-search
+Terminal=false
+Categories=Utility;
+Keywords=notes;search;brain;

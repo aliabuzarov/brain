@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -21,6 +23,270 @@ def _cfg() -> config_mod.Config:
     if config_mod.ensure_config():
         console.print(f"[dim]Created config at {config_mod.CONFIG_PATH}[/]")
     return config_mod.load()
+
+
+def _ask_folders(cfg: config_mod.Config) -> None:
+    console.print("[bold]No folders configured yet.[/] Enter folders to index (read-only), one per line; "
+                  "empty line to finish.")
+    folders: list[Path] = []
+    while True:
+        raw = typer.prompt("folder", default="", show_default=False).strip()
+        if not raw:
+            break
+        p = Path(raw).expanduser().resolve()
+        if p.is_dir():
+            folders.append(p)
+        else:
+            console.print(f"[red]not a directory:[/] {p}")
+    if not folders:
+        raise typer.Exit(1)
+    config_mod.save_folders(cfg, folders)
+    console.print(f"Saved to {cfg.path}")
+
+
+@app.command()
+def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index and rebuild everything.")) -> None:
+    """Index configured folders (incremental: only new/changed files are embedded)."""
+    from rich.progress import (BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn,
+                               TimeElapsedColumn, TimeRemainingColumn)
+
+    from . import db, indexer, power
+    from .models.embedder import make_embedder
+
+    cfg = _cfg()
+    if not cfg.folders:
+        _ask_folders(cfg)
+    indexer.low_priority()
+    if not power.on_ac_power():
+        console.print("[yellow]On battery[/] — indexing anyway since you asked explicitly.")
+
+    with indexer.Lock():
+        conn = db.connect(cfg.db_path)
+        emb = make_embedder(cfg)
+        if reindex:
+            db.reset(conn)
+        try:
+            indexer.check_embedder(conn, emb)
+        except indexer.EmbedderChanged as e:
+            if not typer.confirm(f"Embedder changed ({e.old} → {e.new}). Rebuild the whole index?"):
+                raise typer.Exit(1)
+            db.reset(conn)
+
+        stats = indexer.Stats()
+        cols = (SpinnerColumn(), TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(),
+                TimeElapsedColumn(), TextColumn("ETA"), TimeRemainingColumn())
+        with Progress(*cols, console=console, transient=False) as prog:
+            scan = prog.add_task("Scanning", total=None)
+            jobs = indexer.plan(conn, cfg, stats,
+                                on_extract=lambda p: prog.update(scan, description=f"Extracting {p.name[:40]}"))
+            prog.update(scan, description=f"Scanned {stats.scanned} files", total=1, completed=1)
+            total = sum(len(j.chunks) for j in jobs)
+            if jobs:
+                task = prog.add_task(f"Embedding {len(jobs)} files", total=total)
+                indexer.store(conn, emb, jobs, stats, progress=lambda n: prog.advance(task, n))
+
+    console.print(
+        f"[green]Done.[/] {stats.added} added, {stats.updated} updated, {stats.renamed} renamed, "
+        f"{stats.deleted} deleted, {stats.unchanged} unchanged · chunks: {stats.chunks_embedded} embedded, "
+        f"{stats.chunks_reused} reused")
+    for path, err in stats.failed:
+        console.print(f"[yellow]skipped[/] {path}: {err}")
+
+
+def parse_since(value: str | None) -> float | None:
+    """'7d', '2w', '3m', '1y', or an ISO date → unix time."""
+    import re
+    import time
+    from datetime import datetime
+
+    if not value:
+        return None
+    if m := re.fullmatch(r"(\d+)\s*([dwmy])", value.strip().lower()):
+        days = int(m[1]) * {"d": 1, "w": 7, "m": 30, "y": 365}[m[2]]
+        return time.time() - days * 86400
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        raise typer.BadParameter("use e.g. 7d, 2w, 3m, 1y or 2026-09-01") from None
+
+
+def open_index(cfg: config_mod.Config, need_embedder: bool = True):
+    """(conn, embedder or None). Falls back to keyword-only search if Ollama is unavailable."""
+    from . import db
+    from .models.embedder import make_embedder
+
+    conn = db.connect(cfg.db_path)
+    if not need_embedder:
+        return conn, None
+    emb = make_embedder(cfg)
+    stored = db.get_meta(conn, "embedder")
+    if stored and stored != emb.name:
+        console.print(f"[yellow]Index was built with {stored} but config says {emb.name} — "
+                      f"run `brain index` to rebuild. Using keyword search only.[/]")
+        return conn, None
+    try:
+        emb.embed(["ping"])
+    except Exception as e:
+        console.print(f"[yellow]Embedder unavailable ({type(e).__name__}); keyword search only.[/]")
+        return conn, None
+    return conn, emb
+
+
+def render_results(results) -> None:
+    from rich.text import Text
+
+    home = str(Path.home())
+    for i, r in enumerate(results, start=1):
+        head = Text.assemble((f"{i:>2} ", "bold cyan"), (r.name, "bold"), ("  ·  ", "dim"), (r.location, "green"))
+        if r.heading:
+            head.append(f"  ·  {r.heading[:60]}", style="italic dim")
+        head.append(f"   {r.score:.3f}", style="dim")
+        snip = Text(r.snippet)
+        for s, e in r.spans or []:
+            snip.stylize("bold yellow", s, e)
+        console.print(head)
+        console.print(Text("    ") + snip)
+        console.print(Text("    " + r.path.replace(home, "~", 1), style="dim"))
+
+
+@app.command()
+def search(
+    query: str = typer.Argument(..., help="What you're looking for, in plain language."),
+    type_: list[str] = typer.Option(None, "--type", "-t", help="pdf, pptx, docx, md, txt, ipynb, code"),
+    folder: Path = typer.Option(None, "--folder", "-f", help="Only files under this folder."),
+    since: str = typer.Option(None, "--since", "-s", help="Modified since: 7d, 2w, 3m, 1y or 2026-09-01."),
+    limit: int = typer.Option(10, "--limit", "-k"),
+    plain: bool = typer.Option(False, "--plain", help="One line per result (for dmenu/Walker)."),
+) -> None:
+    """Hybrid (semantic + keyword) search. Then `brain open N` opens result N."""
+    from .search import Filters, save_last
+    from .search import search as do_search
+
+    cfg = _cfg()
+    conn, emb = open_index(cfg)
+    filt = Filters(types=type_ or None, folder=folder.expanduser().resolve() if folder else None,
+                   since=parse_since(since))
+    results = do_search(conn, emb, query, k=limit, filters=filt)
+    save_last(results)
+    if plain:
+        for r in results:
+            print(f"{r.name} · {r.location} — {' '.join(r.snippet.split())[:140]}")
+        return
+    if not results:
+        console.print("[dim]No results.[/]")
+        raise typer.Exit(1)
+    render_results(results)
+
+
+@app.command("open")
+def open_cmd(n: int = typer.Argument(1, help="Result number from the last search.")) -> None:
+    """Open result N of the last search at its page/slide/line."""
+    import sys
+
+    from .opener import open_at
+    from .search import load_last
+
+    results = load_last()
+    if not 1 <= n <= len(results):
+        console.print(f"[red]No result #{n}[/] (last search had {len(results)}).")
+        raise typer.Exit(1)
+    r = results[n - 1]
+    ran = open_at(r["path"], r["ftype"], r["kind"], r.get("focus") or r["start"], in_terminal=sys.stdout.isatty())
+    console.print(f"[dim]{ran}[/]")
+
+
+@app.command()
+def ui() -> None:
+    """Floating search UI: live results, Enter opens at the spot, Tab = ask mode."""
+    from .tui import run
+
+    run()
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(..., help="Question about your notes (English or Azerbaijani)."),
+    cloud: bool = typer.Option(False, "--cloud", help="Use cloud_llm from config instead of the local model."),
+    k: int = typer.Option(5, "--sources", "-k", help="Number of excerpts to give the model."),
+) -> None:
+    """Answer from your notes with citations (local LLM; --cloud optional)."""
+    from .models.llm import make_llm
+    from .rag import ask as do_ask
+    from .rag import tag
+    from .search import save_last
+
+    cfg = _cfg()
+    if cloud and not cfg.cloud_llm:
+        console.print("[red]cloud_llm is not set in config.[/]")
+        raise typer.Exit(1)
+    llm = make_llm(cfg.cloud_llm if cloud else cfg.llm, cfg)
+    conn, emb = open_index(cfg)
+    sources, stream = do_ask(conn, emb, llm, question, k=k)
+    console.print(f"[dim]{llm.name} · {len(sources)} sources[/]\n")
+    try:
+        for piece in stream:
+            console.out(piece, end="", highlight=False)
+    except KeyboardInterrupt:
+        pass
+    console.print()
+    if sources:
+        save_last(sources)
+        console.print("\n[bold]Sources[/] [dim](brain open N)[/]")
+        for i, r in enumerate(sources, start=1):
+            console.print(f" [cyan]{i}[/] {tag(r)}" + (f" [dim]{r.heading[:60]}[/]" if r.heading else ""))
+
+
+@app.command()
+def watch(verbose: bool = typer.Option(False, "-v", "--verbose")) -> None:
+    """Watch folders and keep the index fresh (run via systemd --user)."""
+    import logging
+
+    from . import indexer, watcher
+    from .models.embedder import make_embedder
+
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
+                        format="%(levelname)s %(message)s")  # journald adds timestamps
+    cfg = _cfg()
+    if not cfg.folders:
+        console.print("[red]No folders configured.[/] Run `brain index` first.")
+        raise typer.Exit(1)
+    indexer.low_priority()
+    try:
+        watcher.run(cfg, make_embedder(cfg))
+    except KeyboardInterrupt:
+        pass
+
+
+@app.command()
+def status() -> None:
+    """Index size, last run, models."""
+    import time
+
+    from . import db
+
+    cfg = _cfg()
+    conn = db.connect(cfg.db_path)
+    by_type = conn.execute("SELECT type, count(*) FROM files GROUP BY type ORDER BY 2 DESC").fetchall()
+    n_chunks = conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    empty = conn.execute("SELECT count(*) FROM files f WHERE error IS NULL AND NOT EXISTS "
+                         "(SELECT 1 FROM chunks c WHERE c.file_id = f.id)").fetchone()[0]
+    failed = conn.execute("SELECT count(*) FROM files WHERE error IS NOT NULL").fetchone()[0]
+    last = db.get_meta(conn, "last_index")
+    size = sum(p.stat().st_size for p in cfg.db_path.parent.glob(cfg.db_path.name + "*"))
+
+    t = Table(show_header=False, box=None, padding=(0, 1))
+    t.add_row("[bold]folders[/]", "\n".join(map(str, cfg.folders)) or "[yellow]none[/]")
+    t.add_row("[bold]files[/]", f"{sum(c for _, c in by_type)}  ("
+              + ", ".join(f"{c} {ty}" for ty, c in by_type) + ")")
+    t.add_row("[bold]chunks[/]", str(n_chunks))
+    if empty or failed:
+        t.add_row("[bold]no text[/]", f"{empty} files without extractable text (scans?), {failed} failed")
+    t.add_row("[bold]last index[/]", time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) if last else "never")
+    t.add_row("[bold]embedder[/]", f"{db.get_meta(conn, 'embedder') or cfg.embedder} "
+              f"(dim {db.get_meta(conn, 'dim') or '?'})")
+    t.add_row("[bold]llm[/]", cfg.llm + (f"  · cloud: {cfg.cloud_llm}" if cfg.cloud_llm else ""))
+    t.add_row("[bold]database[/]", f"{cfg.db_path}  ({size / 1e6:.1f} MB)")
+    console.print(t)
 
 
 @app.command()

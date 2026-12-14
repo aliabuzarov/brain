@@ -1,0 +1,236 @@
+"""Hybrid search: vector KNN + FTS5 BM25 (words) + FTS5 trigram (substrings), fused with RRF."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import re
+import sqlite3
+import unicodedata
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from . import config, db
+from .chunker import nfc
+from .extract import format_location
+from .models.embedder import Embedder
+
+RRF_K = 60
+POOL = 50  # candidates per retriever
+WEIGHTS = {"vec": 1.0, "fts": 1.0, "tri": 0.5}
+
+
+@dataclass
+class Result:
+    chunk_id: int
+    path: str
+    ftype: str
+    kind: str
+    start: int
+    end: int
+    heading: str | None
+    text: str
+    score: float
+    snippet: str = ""
+    spans: list[tuple[int, int]] | None = None  # highlight ranges within snippet
+    focus: int | None = None  # best-matching page/slide/line inside the chunk
+
+    @property
+    def target(self) -> int:
+        """Where to open: the focused page/line, else the chunk start."""
+        return self.focus or self.start
+
+    @property
+    def location(self) -> str:
+        if self.focus and self.kind != "line":  # a page/slide is more useful than "pp. 3–5"
+            return format_location(self.kind, self.focus, self.focus)
+        return format_location(self.kind, self.start, self.end)
+
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
+
+@dataclass
+class Filters:
+    types: list[str] | None = None
+    folder: Path | None = None
+    since: float | None = None  # unix time; files modified at/after
+
+    def sql(self) -> tuple[str, list]:
+        where, args = [], []
+        if self.types:
+            where.append(f"f.type IN ({','.join('?' * len(self.types))})")
+            args += self.types
+        if self.folder:
+            where.append("f.path LIKE ? ESCAPE '\\'")
+            esc = str(self.folder).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            args.append(esc.rstrip("/") + "/%")
+        if self.since:
+            where.append("f.mtime >= ?")
+            args.append(self.since)
+        return " AND ".join(where), args
+
+
+def _key(s: str) -> str:
+    """Length-preserving matching key: lowercase, ə→e/ı→i, strip diacritics (ş→s)."""
+    return "".join(unicodedata.normalize("NFD", (c.lower()[:1] or c))[0] for c in db.fold(s))
+
+
+def tokens(query: str) -> list[str]:
+    return [t for t in re.findall(r"\w+", db.fold(nfc(query))) if len(t) > 1]
+
+
+def _prefix(t: str) -> str:
+    """Crude stem for agglutinative Azerbaijani: drop up to 4 trailing chars (suffixes like
+    -lardan, -ları, -sını), keeping at least 5: faktlardan→faktla, törəməsini→törəmə."""
+    return t if len(t) < 7 else t[: max(5, len(t) - 4)]
+
+
+def _vector(conn, qv: bytes, filt: Filters) -> list[int]:
+    if not db.has_vec_table(conn):
+        return []
+    where, args = filt.sql()
+    if not where:
+        rows = conn.execute("SELECT rowid FROM chunks_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                            (qv, POOL))
+    else:  # filtered: exact scan over the matching subset
+        rows = conn.execute(
+            f"SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id JOIN chunks_vec v ON v.rowid = c.id "
+            f"WHERE {where} ORDER BY vec_distance_cosine(v.embedding, ?) LIMIT ?", [*args, qv, POOL])
+    return [r[0] for r in rows]
+
+
+def _fts(conn, table: str, match: str, filt: Filters) -> list[int]:
+    if not match:
+        return []
+    where, args = filt.sql()
+    extra = f" AND rowid IN (SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE {where})" if where else ""
+    try:
+        rows = conn.execute(
+            f"SELECT rowid FROM {table} WHERE {table} MATCH ?{extra} "
+            f"ORDER BY bm25({table}, 1.0, 2.0, 3.0) LIMIT ?", [match, *args, POOL])
+        return [r[0] for r in rows]
+    except sqlite3.OperationalError:
+        return []
+
+
+def _keyword(conn, table: str, terms: list[str], filt: Filters) -> tuple[list[int], float]:
+    """Chunks containing all terms (AND) if there are any; else chunks with any term (OR)."""
+    strict = _fts(conn, table, " AND ".join(terms), filt)
+    if strict or len(terms) < 2:
+        return strict, 1.0
+    return _fts(conn, table, " OR ".join(terms), filt), 1.0
+
+
+def rrf(rankings: dict[str, list[int]], weights: dict[str, float] = WEIGHTS, k: int = RRF_K) -> dict[int, float]:
+    scores: dict[int, float] = {}
+    for name, ids in rankings.items():
+        for rank, cid in enumerate(ids, start=1):
+            scores[cid] = scores.get(cid, 0.0) + weights.get(name, 1.0) / (k + rank)
+    return scores
+
+
+def _terms(query: str) -> list[str]:
+    return sorted({_prefix(_key(t)) for t in tokens(query) if len(t) > 2}, key=len, reverse=True)
+
+
+def focus(text: str, marks: list[list[int]], query: str) -> int | None:
+    """Location (page/slide/line) inside a chunk with the most query-term hits."""
+    if len(marks) < 2 or not (terms := _terms(query)):
+        return None
+    key = _key(text)
+    hits = [m.start() for t in terms for m in re.finditer(re.escape(t), key)]
+    if not hits:
+        return None
+    offsets = [o for o, _ in marks]
+    counts: dict[int, int] = {}
+    for h in hits:
+        i = bisect.bisect_right(offsets, h) - 1
+        counts[i] = counts.get(i, 0) + 1
+    best = max(sorted(counts), key=counts.__getitem__)
+    return marks[best][1]
+
+
+def snippet(text: str, query: str, width: int = 220) -> tuple[str, list[tuple[int, int]]]:
+    """Best window of `text` around query terms, plus highlight spans (relative to the window)."""
+    flat = re.sub(r"\s+", " ", text).strip()
+    key = _key(flat)
+    terms = _terms(query)
+    hits: list[tuple[int, int]] = []
+    for t in terms:
+        for m in re.finditer(re.escape(t), key):
+            s, e = m.start(), m.end()
+            while e < len(key) and key[e].isalnum():  # extend to the whole word
+                e += 1
+            while s > 0 and key[s - 1].isalnum():
+                s -= 1
+            if not any(s < he and hs < e for hs, he in hits):
+                hits.append((s, e))
+    if not hits:
+        win = flat[:width]
+        return (win + ("…" if len(flat) > width else "")), []
+    hits.sort()
+    best = max(range(len(hits)), key=lambda i: sum(1 for h in hits if hits[i][0] <= h[0] < hits[i][0] + width))
+    start = max(0, hits[best][0] - width // 4)
+    if start:
+        start = flat.find(" ", start) + 1 or start
+    end = min(len(flat), start + width)
+    lead = "…" if start else ""
+    spans = [(len(lead) + s - start, len(lead) + min(e, end) - start) for s, e in hits if start <= s < end]
+    return lead + flat[start:end] + ("…" if end < len(flat) else ""), spans
+
+
+def search(conn: sqlite3.Connection, embedder: Embedder | None, query: str, k: int = 10,
+           filters: Filters | None = None) -> list[Result]:
+    filt = filters or Filters()
+    query = nfc(query).strip()
+    toks = tokens(query)
+    rankings: dict[str, list[int]] = {}
+    if embedder is not None:
+        rankings["vec"] = _vector(conn, db.pack(embedder.embed([query])[0]), filt)
+    weights = dict(WEIGHTS)
+    for name, table, terms in (("fts", "chunks_fts", [f'"{t}"' for t in toks]),
+                               ("tri", "chunks_tri", [f'"{_prefix(t)}"' for t in toks if len(t) >= 3])):
+        rankings[name], strength = _keyword(conn, table, terms, filt)
+        weights[name] *= strength
+    scores = rrf(rankings, weights)
+    if not scores:
+        return []
+    ids = sorted(scores, key=scores.__getitem__, reverse=True)
+    rows = {r["id"]: r for r in conn.execute(
+        f'SELECT c.id, c.kind, c.start, c."end", c.heading, c.text, c.hash, c.marks, f.path, f.type '
+        f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({','.join('?' * len(ids))})", ids)}
+    out: list[Result] = []
+    seen: set = set()
+    for cid in ids:
+        r = rows.get(cid)
+        if r is None or r["hash"] in seen:  # identical chunk in a duplicate file copy
+            continue
+        res = Result(cid, r["path"], r["type"], r["kind"], r["start"], r["end"], r["heading"],
+                     r["text"], scores[cid], *snippet(r["text"], query),
+                     focus(r["text"], json.loads(r["marks"] or "[]"), query))
+        spot = (r["path"], res.location)  # overlapping chunks can point at the same page
+        if spot in seen:
+            continue
+        seen |= {r["hash"], spot}
+        out.append(res)
+        if len(out) == k:
+            break
+    return out
+
+
+def _last_path() -> Path:
+    return config.DATA_DIR / "last_results.json"
+
+
+def save_last(results: list[Result], path: Path | None = None) -> None:
+    path = path or _last_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keep = ("path", "ftype", "kind", "start", "end", "heading", "focus")
+    path.write_text(json.dumps([{k: v for k, v in asdict(r).items() if k in keep} for r in results]))
+
+
+def load_last(path: Path | None = None) -> list[dict]:
+    path = path or _last_path()
+    return json.loads(path.read_text()) if path.exists() else []

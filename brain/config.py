@@ -21,8 +21,13 @@ TEMPLATE = """\
 # Folders to index (read-only). Use absolute paths or ~.
 folders = []
 
-# Glob patterns matched against each path component and the file name.
+# Glob patterns matched against each directory name and the file name.
+# A trailing "/" matches directories only (e.g. "*/" = don't descend into subfolders).
 exclude = ["node_modules", ".venv", ".git", "__pycache__", "dist", "build", "*.min.js"]
+
+# File types to index; empty = all supported.
+# Supported: pdf, pptx, docx, md, txt, ipynb, code (.py .cpp .h .c .js .ts .sql .java .go .rs)
+types = []
 
 # "<provider>:<model>". Changing the embedder requires a full re-index.
 embedder = "ollama:bge-m3"
@@ -39,15 +44,19 @@ ollama_url = "http://localhost:11434"
 keep_alive = "2m"          # how long Ollama keeps a model in RAM after use
 
 index_on_battery = false   # watcher defers indexing until on AC power
+
+# OCR scanned PDF pages and .png/.jpg images with tesseract (eng+aze if installed). Slow.
+ocr = false
 """
 
-DEFAULT_LLM = "qwen3:4b"  # replaced in step 2 after the Azerbaijani test
+DEFAULT_LLM = "qwen3.5:4b"  # best of qwen3:4b / qwen3.5:4b / gemma3:4b on Azerbaijani RAG tests
 
 
 @dataclass
 class Config:
     folders: list[Path] = field(default_factory=list)
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE))
+    types: list[str] = field(default_factory=list)
     embedder: str = "ollama:bge-m3"
     llm: str = f"ollama:{DEFAULT_LLM}"
     cloud_llm: str = ""
@@ -56,6 +65,7 @@ class Config:
     ollama_url: str = "http://localhost:11434"
     keep_alive: str = "2m"
     index_on_battery: bool = False
+    ocr: bool = False
     path: Path = CONFIG_PATH
 
     @property

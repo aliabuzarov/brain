@@ -23,7 +23,8 @@ class Segment:
 
 CODE_SUFFIXES = {".py", ".cpp", ".cc", ".hpp", ".h", ".c", ".js", ".ts", ".sql", ".java", ".go", ".rs"}
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
-SUPPORTED = {".pdf", ".pptx", ".docx", ".ipynb"} | CODE_SUFFIXES | TEXT_SUFFIXES
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}  # only indexed when ocr = true
+SUPPORTED = {".pdf", ".pptx", ".docx", ".ipynb"} | CODE_SUFFIXES | TEXT_SUFFIXES | IMAGE_SUFFIXES
 
 
 def file_type(path: Path) -> str | None:
@@ -34,14 +35,22 @@ def file_type(path: Path) -> str | None:
         return "code"
     if s in TEXT_SUFFIXES:
         return "md" if s != ".txt" else "txt"
+    if s in IMAGE_SUFFIXES:
+        return "image"
     return s[1:]
 
 
-def extract(path: Path) -> list[Segment]:
+def extract(path: Path, ocr: bool = False) -> list[Segment]:
     ftype = file_type(path)
     if ftype == "pdf":
-        from .pdf import extract as fn
-    elif ftype == "pptx":
+        from .pdf import extract as pdf_extract
+
+        return [s for s in pdf_extract(path, ocr=ocr) if s.text.strip()]
+    if ftype == "image":
+        from .ocr import extract_image
+
+        return [s for s in extract_image(path) if s.text.strip()] if ocr else []
+    if ftype == "pptx":
         from .pptx import extract as fn
     elif ftype == "docx":
         from .docx import extract as fn

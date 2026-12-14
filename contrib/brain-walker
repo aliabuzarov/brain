@@ -1,0 +1,12 @@
+#!/bin/bash
+# brain search from Walker (dmenu mode): type a query → pick a result → opens at the page/line.
+set -euo pipefail
+q=$(walker --dmenu --inputonly --placeholder "Search your notes…") || exit 0
+[[ -z ${q// } ]] && exit 0
+results=$(brain search --plain --limit 15 "$q" 2>/dev/null) || true
+if [[ -z $results ]]; then
+  notify-send -a brain "brain" "No results for: $q"
+  exit 0
+fi
+i=$(printf '%s\n' "$results" | walker --dmenu --index --placeholder "$q") || exit 0
+[[ -n $i ]] && exec brain open $((i + 1))
