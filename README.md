@@ -142,6 +142,13 @@ DOCX (paragraphs, heading styles, tables), Markdown/TXT (lines, `#` headings), J
 (cells), code `.py .cpp .h .c .js .ts .sql .java .go .rs` (split by function/class, exact
 line ranges), and with `ocr = true` scanned PDFs and images.
 
+Every result has one exact location: a chunk never spans two PDF pages, slides or notebook
+cells. PDFs show the printed page label and the physical page when they differ
+(`p. 142 (PDF 160)`); `brain open` always jumps to the physical page. Code and text show
+`lines 10–40` and open at the best-matching line; notebooks show `cell 4, lines 2–5`.
+After upgrading Brain, the next `brain index` re-chunks older files one by one (reusing
+vectors for unchanged text); the index stays searchable throughout.
+
 Your files are only ever **read**. The index lives in `~/.local/share/brain/brain.db`.
 
 ## Local inference

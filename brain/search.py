@@ -46,6 +46,9 @@ class Result:
     snippet: str = ""
     spans: list[tuple[int, int]] | None = None  # highlight ranges within snippet
     focus: int | None = None  # best-matching page/slide/line inside the chunk
+    label: str | None = None  # printed PDF page label
+    sub_start: int | None = None  # notebook cells: lines within the cell
+    sub_end: int | None = None
 
     @property
     def target(self) -> int:
@@ -54,9 +57,10 @@ class Result:
 
     @property
     def location(self) -> str:
-        if self.focus and self.kind != "line":  # a page/slide is more useful than "pp. 3–5"
+        """The resolved location shown everywhere (CLI, TUI, Walker, `ask` citations)."""
+        if self.focus and self.kind != "line":  # chunk from before chunker v2 spanning pages
             return format_location(self.kind, self.focus, self.focus)
-        return format_location(self.kind, self.start, self.end)
+        return format_location(self.kind, self.start, self.end, self.label, self.sub_start, self.sub_end)
 
     @property
     def name(self) -> str:
@@ -145,18 +149,21 @@ def _terms(query: str) -> list[str]:
 
 
 def focus(text: str, marks: list[list[int]], query: str) -> int | None:
-    """Location (page/slide/line) inside a chunk with the most query-term hits."""
+    """Location (page/slide/line) inside a chunk with the most query-term hits. Whole-term
+    matches outweigh stem-prefix matches (marker3q5 vs the shared prefix "marke")."""
     if len(marks) < 2 or not (terms := _terms(query)):
         return None
     key = _key(text)
-    hits = [m.start() for t in terms for m in re.finditer(re.escape(t), key)]
+    whole = {_key(t) for t in tokens(query) if len(t) > 2}
+    hits = [(m.start(), 1) for t in terms for m in re.finditer(re.escape(t), key)]
+    hits += [(m.start(), 2) for t in whole for m in re.finditer(re.escape(t), key)]
     if not hits:
         return None
     offsets = [o for o, _ in marks]
     counts: dict[int, int] = {}
-    for h in hits:
+    for h, weight in hits:
         i = bisect.bisect_right(offsets, h) - 1
-        counts[i] = counts.get(i, 0) + 1
+        counts[i] = counts.get(i, 0) + weight
     best = max(sorted(counts), key=counts.__getitem__)
     return marks[best][1]
 
@@ -247,7 +254,8 @@ def _search(conn, embedder, query, k, filters, on_inference_unavailable, on_back
     ids = sorted(scores, key=scores.__getitem__, reverse=True)
     try:
         rows = {r["id"]: r for r in conn.execute(
-            f'SELECT c.id, c.kind, c.start, c."end", c.heading, c.text, c.hash, c.marks, f.path, f.type '
+            f'SELECT c.id, c.kind, c.start, c."end", c.heading, c.text, c.hash, c.marks, c.label, c.sub_start, '
+            f"c.sub_end, f.path, f.type "
             f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({','.join('?' * len(ids))})", ids)}
     except sqlite3.DatabaseError as e:
         raise SearchBackendError({"rows": e}) from e
@@ -259,7 +267,8 @@ def _search(conn, embedder, query, k, filters, on_inference_unavailable, on_back
             continue
         res = Result(cid, r["path"], r["type"], r["kind"], r["start"], r["end"], r["heading"],
                      r["text"], scores[cid], *snippet(r["text"], query),
-                     focus(r["text"], json.loads(r["marks"] or "[]"), query))
+                     focus(r["text"], json.loads(r["marks"] or "[]"), query),
+                     label=r["label"], sub_start=r["sub_start"], sub_end=r["sub_end"])
         spot = (r["path"], res.location)  # overlapping chunks can point at the same page
         if spot in seen:
             continue

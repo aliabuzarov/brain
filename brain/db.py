@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS files (
     size INTEGER NOT NULL,
     type TEXT NOT NULL,
     indexed_at REAL NOT NULL,
-    error TEXT
+    error TEXT,
+    chunker_version INTEGER      -- NULL = chunked before versioning; see chunker.CHUNKER_VERSION
 );
 CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
 CREATE TABLE IF NOT EXISTS chunks (
@@ -31,7 +32,10 @@ CREATE TABLE IF NOT EXISTS chunks (
     heading TEXT,
     text TEXT NOT NULL,
     hash TEXT NOT NULL,
-    marks TEXT                   -- JSON [[offset, location], ...] within text
+    marks TEXT,                  -- JSON [[offset, location], ...] within text
+    label TEXT,                  -- printed PDF page label (start = physical page index), NULL if none
+    sub_start INTEGER,           -- notebook cells: first/last line within the cell
+    sub_end INTEGER
 );
 CREATE INDEX IF NOT EXISTS chunks_file ON chunks(file_id);
 CREATE INDEX IF NOT EXISTS chunks_hash ON chunks(hash);
@@ -44,6 +48,22 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_tri USING fts5(
     text, heading, name, content='', contentless_delete=1,
     tokenize='trigram remove_diacritics 1');
 """
+
+
+# Columns added after the first schema: (table, column, type). Additive and nullable only.
+ADDED_COLUMNS = [("files", "chunker_version", "INTEGER"), ("chunks", "label", "TEXT"),
+                 ("chunks", "sub_start", "INTEGER"), ("chunks", "sub_end", "INTEGER")]
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, column, type_ in ADDED_COLUMNS:
+        if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
+            except sqlite3.OperationalError as e:  # another process added it concurrently
+                if "duplicate column" not in str(e):
+                    raise
+    conn.commit()
 
 
 _FOLD = str.maketrans({"ə": "e", "Ə": "E", "ı": "i"})
@@ -66,6 +86,7 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 

@@ -4,6 +4,9 @@ Sizes are in characters (~4 chars/token for English, a bit less for Azerbaijani)
 Segments are first cut into small *pieces* (never crossing a line/page boundary we need
 to report), then pieces are packed into chunks. A heading change (new section, new
 function) starts a new chunk once the current one is reasonably full.
+
+Every chunk has one exact location: PDF pages, slides and notebook cells are never merged
+(overlap stays within the unit); line chunks record every non-blank line they contain.
 """
 
 from __future__ import annotations
@@ -14,6 +17,9 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from .extract import Segment
+
+CHUNKER_VERSION = 2  # bump when chunk boundaries/locations change; files are re-chunked incrementally
+UNITS = ("page", "slide", "cell")  # a chunk never spans two of these
 
 TARGET = 2400   # ~600 tokens
 PIECE = 300     # max piece size; < OVERLAP so at least one piece always carries over
@@ -30,6 +36,8 @@ class Piece:
     start: int
     end: int
     heading: str | None
+    label: str | None = None
+    line: int | None = None  # number of the piece's first line (file line, or line within a cell)
 
 
 @dataclass
@@ -39,9 +47,12 @@ class Chunk:
     start: int
     end: int
     heading: str | None
-    # (char offset in text, location) where each page/slide/line run begins, so search can
-    # point at the exact page inside a multi-page chunk
+    # (char offset in text, location) where each page/slide/cell or non-blank line begins, so
+    # search can point at the exact line inside a chunk
     marks: list[tuple[int, int]] = field(default_factory=list)
+    label: str | None = None      # printed PDF page label
+    sub_start: int | None = None  # cell chunks: first/last non-blank line within the cell
+    sub_end: int | None = None
 
     @property
     def embed_text(self) -> str:
@@ -74,42 +85,51 @@ def _hard_split(s: str, n: int) -> list[str]:
     return out + [s] if s else out
 
 
+def _line_groups(text: str, first: int) -> list[tuple[str, int, int]]:
+    """Consecutive lines grouped into pieces of ≤ PIECE chars: (text, first line, last line)."""
+    out: list[tuple[str, int, int]] = []
+    lines = text.split("\n")
+    group: list[str] = []
+    gstart = first
+    size = 0
+    for i, line in enumerate(lines):
+        ln = first + i
+        if group and size + len(line) > PIECE:
+            out.append(("\n".join(group), gstart, ln - 1))
+            group, size = [], 0
+        if not group:
+            gstart = ln
+        if len(line) > PIECE:  # e.g. a very long single line: split it, same line number
+            if group:
+                out.append(("\n".join(group), gstart, ln - 1))
+            out += [(p, ln, ln) for p in _hard_split(line, PIECE)]
+            group, size = [], 0
+            continue
+        group.append(line)
+        size += len(line) + 1
+    if group:
+        out.append(("\n".join(group), gstart, first + len(lines) - 1))
+    return out
+
+
 def _pieces(seg: Segment) -> list[Piece]:
     h = nfc(seg.heading) if seg.heading else None
     out: list[Piece] = []
     if seg.kind == "line":  # code/text: keep exact line numbers and indentation
-        group: list[str] = []
-        gstart = seg.start
-        size = 0
-        for i, line in enumerate(nfc(seg.text).split("\n")):
-            ln = seg.start + i
-            if group and size + len(line) > PIECE:
-                out.append(Piece("\n".join(group), gstart, ln - 1, h))
-                group, size = [], 0
-            if not group:
-                gstart = ln
-            if len(line) > PIECE:  # e.g. a very long single line: split it, same line number
-                if group:
-                    out.append(Piece("\n".join(group), gstart, ln - 1, h))
-                out += [Piece(p, ln, ln, h) for p in _hard_split(line, PIECE)]
-                group, size = [], 0
-                continue
-            group.append(line)
-            size += len(line) + 1
-        if group:
-            out.append(Piece("\n".join(group), gstart, seg.end, h))
-        return out
-    # page / slide / para / cell: one location for the whole segment
+        return [Piece(t, a, b, h, line=a) for t, a, b in _line_groups(nfc(seg.text), seg.start)]
+    if seg.kind == "cell":  # notebook cell: lines within the cell
+        return [Piece(t, seg.start, seg.end, h, line=a) for t, a, _ in _line_groups(nfc(seg.text), 1)]
+    # page / slide / para: one location for the whole segment
     for para in re.split(r"\n\s*\n", clean_prose(seg.text)):
         buf = ""
         for sent in _SENT.split(para):
             for part in _hard_split(sent, PIECE):
                 if buf and len(buf) + len(part) + 1 > PIECE:
-                    out.append(Piece(buf, seg.start, seg.end, h))
+                    out.append(Piece(buf, seg.start, seg.end, h, seg.label))
                     buf = ""
                 buf = f"{buf} {part}" if buf else part
         if buf.strip():
-            out.append(Piece(buf, seg.start, seg.end, h))
+            out.append(Piece(buf, seg.start, seg.end, h, seg.label))
     return out
 
 
@@ -117,28 +137,42 @@ def chunk(segments: list[Segment]) -> list[Chunk]:
     if not segments:
         return []
     kind = segments[0].kind
-    joiner = "\n" if kind == "line" else "\n\n" if kind == "cell" else " "
+    joiner = "\n" if kind in ("line", "cell") else " "
     chunks: list[Chunk] = []
     cur: list[Piece] = []
     size = 0
 
     def emit() -> None:
         marks: list[tuple[int, int]] = []
+        lines: list[tuple[int, int]] = []  # (offset, line number) of each non-blank line
         off = 0
         for p in cur:
             if not marks or marks[-1][1] != p.start:
                 marks.append((off, p.start))
+            if p.line is not None:
+                o = off
+                for i, t in enumerate(p.text.split("\n")):
+                    if t.strip() and (not lines or lines[-1][1] != p.line + i):
+                        lines.append((o, p.line + i))
+                    o += len(t) + 1
             off += len(p.text) + len(joiner)
-        chunks.append(Chunk(joiner.join(p.text for p in cur), kind,
-                            min(p.start for p in cur), max(p.end for p in cur), cur[0].heading, marks))
+        start, end = min(p.start for p in cur), max(p.end for p in cur)
+        sub = (None, None)
+        if kind == "line" and lines:
+            marks, start, end = lines, lines[0][1], lines[-1][1]
+        elif kind == "cell" and lines:
+            sub = (lines[0][1], lines[-1][1])
+        chunks.append(Chunk(joiner.join(p.text for p in cur), kind, start, end, cur[0].heading, marks,
+                            cur[0].label, *sub))
 
     for p in (p for s in segments for p in _pieces(s)):
+        new_unit = bool(cur) and kind in UNITS and p.start != cur[-1].start
         new_section = bool(cur) and p.heading != cur[-1].heading and size >= MIN_FLUSH
-        if cur and (new_section or size + len(p.text) > TARGET):
+        if cur and (new_unit or new_section or size + len(p.text) > TARGET):
             emit()
             carry: list[Piece] = []
             acc = 0
-            if not new_section:  # overlap only within a section
+            if not (new_unit or new_section):  # overlap only within a page/slide/cell and section
                 for q in reversed(cur):
                     if acc + len(q.text) > OVERLAP:
                         break

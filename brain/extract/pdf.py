@@ -30,5 +30,5 @@ def extract(path: Path, ocr: bool = False) -> list[Segment]:
 
                 text = ocr_png(page.get_pixmap(dpi=200, colorspace=pymupdf.csGRAY).tobytes("png"))
             k = bisect.bisect_right(toc_pages, i) - 1
-            segs.append(Segment(text, "page", i, i, toc[k][1] if k >= 0 else None))
+            segs.append(Segment(text, "page", i, i, toc[k][1] if k >= 0 else None, page.get_label() or None))
     return segs

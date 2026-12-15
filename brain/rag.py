@@ -6,7 +6,6 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 
-from .extract import format_location
 from .models.embedder import Embedder
 from .models.llm import LLM
 from .search import Result, SearchBackendError, search, snippet
@@ -38,7 +37,7 @@ def language(question: str) -> str:
 
 
 def tag(r: Result) -> str:
-    return f"[{r.name}, {format_location(r.kind, r.start, r.end)}]"
+    return f"[{r.name}, {r.location}]"
 
 
 def build_prompt(question: str, results: list[Result]) -> str:

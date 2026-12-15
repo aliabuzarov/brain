@@ -7,8 +7,8 @@ A new session resumes at the first item that is not `done`.
 |---|------|----------|--------|--------|
 | 0 | Commit Phase 1.1 + repo housekeeping | — | done | 5ebd37a |
 | 1 | R2: root-safe reconciliation | High | done | bc4b12f |
-| 2 | R10: surface FTS errors | Med-high | awaiting approval | |
-| 3 | R3: exact page/slide/line locations | High | todo | |
+| 2 | R10: surface FTS errors | Med-high | done | 05da131 |
+| 3 | R3: exact page/slide/line locations | High | awaiting approval | |
 | 4 | R8: per-session result files | High | todo | |
 | 5 | R1: lexical-first, resumable embedding | High | todo | |
 | 6 | Atomic `--reindex` | High | todo | |
@@ -27,9 +27,14 @@ A new session resumes at the first item that is not `done`.
 - Item 1: resolved — owner approved the `unmounted` heuristic (st_dev change **and** no indexed files present).
 - Item 1: tombstones/`brain prune` follow-up — owner decides later.
 
+- Item 3: DDL approved (files.chunker_version, chunks.label/sub_start/sub_end); notebooks chunk per cell (owner).
+- Item 3: real-index rebuild is run by the owner (plan in the Item 3 hand-off / engineering log).
+
 ## Log
 
 - 2026-12-15 — Item 0: suite green (116 passed). Reports moved to `docs/reports/`, doc links updated. Committed as 5ebd37a; `docs/reports/` gitignored. Next: Item 1 (R2).
 - 2026-12-15 — Item 1: implemented + 12 regressions; suite 116 → 128 passed. Awaiting commit approval.
 - 2026-12-15 — Item 1: committed as bc4b12f. Next: Item 2 (R10).
 - 2026-12-15 — Item 2: implemented + 8 regressions; suite 128 → 136 passed. Awaiting commit approval.
+- 2026-12-15 — Item 2: committed as 05da131. Next: Item 3 (R3).
+- 2026-12-15 — Item 3: implemented + 12 regressions; suite 136 → 148 passed. Awaiting commit approval.

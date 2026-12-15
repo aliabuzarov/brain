@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config, db
-from .chunker import Chunk, chunk
+from .chunker import CHUNKER_VERSION, Chunk, chunk
 from .config import Config
 from .extract import extract, file_type
 from .models.embedder import Embedder
@@ -283,7 +283,8 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
     jobs: list[Job] = []
     for p, st in sorted(found.items()):
         row = known.get(p)
-        retry = row is not None and row["id"] in retry_empty
+        # re-extract if OCR was just enabled for an empty file, or it was chunked by an older chunker
+        retry = row is not None and (row["id"] in retry_empty or row["chunker_version"] != CHUNKER_VERSION)
         if row and not retry and row["mtime"] == st.st_mtime and row["size"] == st.st_size:
             stats.unchanged += 1
             continue
@@ -366,26 +367,29 @@ def store(conn: sqlite3.Connection, embedder: Embedder, jobs: list[Job], stats: 
 
         if job.file_id is not None:
             db.delete_chunks(conn, job.file_id)
-            conn.execute("UPDATE files SET hash=?, mtime=?, size=?, indexed_at=?, error=? WHERE id=?",
-                         (job.hash, job.st.st_mtime, job.st.st_size, time.time(), job.error, job.file_id))
+            conn.execute("UPDATE files SET hash=?, mtime=?, size=?, indexed_at=?, error=?, chunker_version=? "
+                         "WHERE id=?", (job.hash, job.st.st_mtime, job.st.st_size, time.time(), job.error,
+                                        CHUNKER_VERSION, job.file_id))
             file_id = job.file_id
             stats.updated += 1
         else:
             file_id = conn.execute(
-                "INSERT INTO files(path, hash, mtime, size, type, indexed_at, error) VALUES(?,?,?,?,?,?,?)",
-                (str(job.path), job.hash, job.st.st_mtime, job.st.st_size, file_type(job.path),
-                 time.time(), job.error)).lastrowid
+                "INSERT INTO files(path, hash, mtime, size, type, indexed_at, error, chunker_version) "
+                "VALUES(?,?,?,?,?,?,?,?)", (str(job.path), job.hash, job.st.st_mtime, job.st.st_size,
+                                            file_type(job.path), time.time(), job.error, CHUNKER_VERSION)).lastrowid
             stats.added += 1
         name = db.fold(job.path.stem.replace("_", " "))
         for ord_, c in enumerate(job.chunks):
             cid = conn.execute(
-                'INSERT INTO chunks(file_id, ord, kind, start, "end", heading, text, hash, marks) '
-                'VALUES(?,?,?,?,?,?,?,?,?)',
-                (file_id, ord_, c.kind, c.start, c.end, c.heading, c.text, c.hash, json.dumps(c.marks))).lastrowid
+                'INSERT INTO chunks(file_id, ord, kind, start, "end", heading, text, hash, marks, label, '
+                'sub_start, sub_end) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (file_id, ord_, c.kind, c.start, c.end, c.heading, c.text, c.hash, json.dumps(c.marks),
+                 c.label, c.sub_start, c.sub_end)).lastrowid
             row = (cid, db.fold(c.text), db.fold(c.heading or ""), name)
             conn.execute("INSERT INTO chunks_fts(rowid, text, heading, name) VALUES(?,?,?,?)", row)
             conn.execute("INSERT INTO chunks_tri(rowid, text, heading, name) VALUES(?,?,?,?)", row)
             conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?, ?)", (cid, vectors[c.hash]))
         conn.commit()
     db.set_meta(conn, "last_index", str(time.time()))
+    db.set_meta(conn, "chunker_version", str(CHUNKER_VERSION))
     conn.commit()

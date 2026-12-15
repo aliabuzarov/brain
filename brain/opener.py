@@ -7,7 +7,11 @@ import shlex
 import shutil
 import subprocess
 
-# desktop-file id -> (binary, argv builder for a 1-based physical page index)
+# desktop-file id -> (binary, argv builder for a 1-based physical page index). Always the
+# physical index, never the printed label. Verified via --help on the dev machine (2026-12-15):
+# evince/papers `-i, --page-index` = page number, `-p, --page-label` = label. zathura and okular
+# weren't installed there; per their manuals zathura `-P/--page` and okular `-p/--page` take the
+# 1-based page number, and mupdf takes it as the second positional argument.
 PDF_VIEWERS = {
     "org.pwmt.zathura": ("zathura", lambda f, p: ["zathura", "-P", str(p), f]),
     "zathura": ("zathura", lambda f, p: ["zathura", "-P", str(p), f]),
