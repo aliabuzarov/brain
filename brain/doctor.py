@@ -24,6 +24,18 @@ def run(cfg: Config) -> list[tuple[str, str, str]]:
         missing = [f for f in cfg.folders if not f.is_dir()]
         add(FAIL if missing else OK, "folders",
             f"missing: {', '.join(map(str, missing))}" if missing else f"{len(cfg.folders)} configured")
+        if cfg.db_path.exists():  # don't create a database just to check
+            from . import db, indexer
+            conn = db.connect(cfg.db_path)
+            try:
+                for f in cfg.folders:
+                    state = indexer.root_state(conn, f)
+                    if state == indexer.ROOT_OK:
+                        state = indexer.root_record(conn, f).get("status", indexer.ROOT_OK)
+                    if state in (indexer.ROOT_UNMOUNTED, indexer.ROOT_PARTIAL):
+                        add(WARN, "folder", f"{f}: {state} at last check — skipped by indexing, index preserved")
+            finally:
+                conn.close()
     else:
         add(WARN, "folders", "none configured yet (`brain index` will ask)")
 

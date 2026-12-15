@@ -5,8 +5,8 @@ A new session resumes at the first item that is not `done`.
 
 | # | Item | Severity | Status | Commit |
 |---|------|----------|--------|--------|
-| 0 | Commit Phase 1.1 + repo housekeeping | — | awaiting approval | |
-| 1 | R2: root-safe reconciliation | High | todo | |
+| 0 | Commit Phase 1.1 + repo housekeeping | — | done | 5ebd37a |
+| 1 | R2: root-safe reconciliation | High | awaiting approval | |
 | 2 | R10: surface FTS errors | Med-high | todo | |
 | 3 | R3: exact page/slide/line locations | High | todo | |
 | 4 | R8: per-session result files | High | todo | |
@@ -24,6 +24,10 @@ A new session resumes at the first item that is not `done`.
 - Item 0: resolved — `docs/reports/` is gitignored (local only).
 - Item 0: resolved — AGENTS.md and `.codex/` are committed.
 
+- Item 1: resolved — owner approved the `unmounted` heuristic (st_dev change **and** no indexed files present).
+- Item 1: tombstones/`brain prune` follow-up — owner decides later.
+
 ## Log
 
-- 2026-12-15 — Item 0: suite green (116 passed). Reports moved to `docs/reports/`, doc links updated. Awaiting commit approval.
+- 2026-12-15 — Item 0: suite green (116 passed). Reports moved to `docs/reports/`, doc links updated. Committed as 5ebd37a; `docs/reports/` gitignored. Next: Item 1 (R2).
+- 2026-12-15 — Item 1: implemented + 12 regressions; suite 116 → 128 passed. Awaiting commit approval.

@@ -31,6 +31,7 @@ class Collector(FileSystemEventHandler):
         self.lock = threading.Lock()
         self.files: set[Path] = set()
         self.dirs: set[Path] = set()  # moved/deleted directories: expand later
+        self.full = False  # a root itself changed (deleted/moved/recreated): rule-based full rescan
         self.last = 0.0
 
     def _root(self, p: Path) -> Path | None:
@@ -39,7 +40,12 @@ class Collector(FileSystemEventHandler):
     def _add(self, raw: str | bytes, is_dir: bool) -> None:
         p = Path(os.fsdecode(raw))
         root = self._root(p)
-        if root is None or p == root:
+        if root is None:
+            return
+        if p == root:
+            with self.lock:
+                self.full = True
+                self.last = time.monotonic()
             return
         if is_dir:
             if not any(indexer._dir_excluded(d, self.cfg.exclude) for d in p.relative_to(root).parts):
@@ -70,6 +76,14 @@ class Collector(FileSystemEventHandler):
             batch = (self.files, self.dirs)
             self.files, self.dirs = set(), set()
             return batch
+
+    def take_full(self) -> bool:
+        """True once if a root event is pending and the folder has been quiet for DEBOUNCE seconds."""
+        with self.lock:
+            if not self.full or time.monotonic() - self.last < DEBOUNCE:
+                return False
+            self.full = False
+            return True
 
     def put_back(self, files: set[Path], dirs: set[Path]) -> None:
         with self.lock:
@@ -113,6 +127,15 @@ def _summary(s: indexer.Stats) -> str:
             f"(embedded {s.chunks_embedded}, reused {s.chunks_reused}, failed {len(s.failed)})")
 
 
+def _warn_roots(s: indexer.Stats) -> None:
+    for root, rs in s.roots.items():
+        if rs.status != indexer.ROOT_OK:
+            log.warning("%s: %s — skipped, index preserved (%d files)", root, rs.status, rs.kept)
+    for root, n in s.withheld.items():
+        log.warning("%s: %d deletions withheld (mass-deletion guard) — run `brain index --allow-mass-delete` "
+                    "if intended", root, n)
+
+
 def _recursive(cfg: Config) -> bool:
     """If excludes rule out every subdirectory (e.g. "*/"), watch only the top level."""
     return not indexer._dir_excluded("\x00any-dir", cfg.exclude)
@@ -147,9 +170,13 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
                 waiting_for_ac = False
             batch = None
             try:
+                if collector.take_full():
+                    pending_full = True
                 if pending_full:
                     log.info("reconciling with disk…")
-                    log.info("reconcile: %s", _summary(index_batch(cfg, embedder, None)))
+                    stats = index_batch(cfg, embedder, None)
+                    log.info("reconcile: %s", _summary(stats))
+                    _warn_roots(stats)
                     pending_full = False
                     continue
                 batch = collector.take()
@@ -161,6 +188,7 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
                 if paths:
                     stats = index_batch(cfg, embedder, paths)
                     log.info("%d changed path(s): %s", len(paths), _summary(stats))
+                    _warn_roots(stats)
                     for p, err in stats.failed:
                         log.warning("skipped %s: %s", p, err)
             except indexer.EmbedderChanged:

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -26,11 +27,21 @@ from .models.embedder import Embedder
 
 BATCH = 16
 
+# Root availability (see root_state). Anything but OK means: keep that root's index as-is.
+ROOT_OK, ROOT_MISSING, ROOT_UNMOUNTED, ROOT_PARTIAL = "ok", "missing", "unmounted", "partial"
+
 
 class EmbedderChanged(Exception):
     def __init__(self, old: str, new: str):
         super().__init__(f"index was built with {old}, config now says {new}")
         self.old, self.new = old, new
+
+
+@dataclass
+class RootScan:
+    status: str
+    failed: list[Path] = field(default_factory=list)  # subtrees whose index must be kept
+    kept: int = 0  # indexed files not seen but preserved because their subtree was unavailable
 
 
 @dataclass
@@ -44,6 +55,8 @@ class Stats:
     failed: list[tuple[str, str]] = field(default_factory=list)
     chunks_embedded: int = 0
     chunks_reused: int = 0
+    roots: dict[Path, RootScan] = field(default_factory=dict)
+    withheld: dict[Path, int] = field(default_factory=dict)  # root -> deletions blocked by the guard
 
 
 def low_priority() -> None:
@@ -72,10 +85,69 @@ def wanted(path: Path, root: Path, cfg: Config) -> bool:
     return not any(_dir_excluded(d, cfg.exclude) for d in dirs) and not _file_excluded(name, cfg.exclude)
 
 
-def scan(cfg: Config) -> dict[Path, os.stat_result]:
+def _device(path: Path) -> int:
+    return os.stat(path).st_dev
+
+
+def _like_under(root: Path) -> str:
+    return str(root).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+
+
+def root_record(conn: sqlite3.Connection, root: Path) -> dict:
+    """{"dev", "last_ok", "status"} from the last full scan of `root`, or {} if never scanned."""
+    raw = db.get_meta(conn, f"root:{root}")
+    return json.loads(raw) if raw else {}
+
+
+def _known_files_present(conn: sqlite3.Connection, root: Path, sample: int = 20) -> bool:
+    rows = conn.execute("SELECT path, mtime, size FROM files WHERE path LIKE ? ESCAPE '\\' LIMIT ?",
+                        (_like_under(root), sample))
+    for path, mtime, size in rows:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mtime == mtime and st.st_size == size:
+            return True
+    return False
+
+
+def root_state(conn: sqlite3.Connection, root: Path) -> str:
+    """Availability of a configured root, without walking it. The single source of truth for
+    index, watcher, status, doctor and open.
+
+    missing:   path doesn't exist (or isn't a directory)
+    unmounted: st_dev differs from the last ok scan and none of its indexed files are present
+               (device numbers of btrfs subvolumes / USB disks may change across reboots; the
+               same files with the same size+mtime mean the same data, so that counts as ok)
+    partial:   the root itself can't be stat'ed (permissions)
+    ok:        walkable; a walk may still downgrade it to partial (see scan)
+    """
+    try:
+        dev = _device(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return ROOT_MISSING
+    except OSError:
+        return ROOT_PARTIAL
+    if not root.is_dir():
+        return ROOT_MISSING
+    old = root_record(conn, root).get("dev")
+    if old is not None and old != dev and not _known_files_present(conn, root):
+        return ROOT_UNMOUNTED
+    return ROOT_OK
+
+
+def scan(cfg: Config, conn: sqlite3.Connection) -> tuple[dict[Path, os.stat_result], dict[Path, RootScan]]:
+    """Walk every available root. Unavailable roots aren't walked; walk errors mark subtrees failed."""
     found: dict[Path, os.stat_result] = {}
+    roots: dict[Path, RootScan] = {}
     for root in cfg.folders:
-        for dirpath, dirnames, filenames in os.walk(root):
+        state = root_state(conn, root)
+        if state != ROOT_OK:
+            roots[root] = RootScan(state, [root])
+            continue
+        failed: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: failed.append(Path(e.filename or root))):
             d = Path(dirpath)
             dirnames[:] = [n for n in dirnames if not _dir_excluded(n, cfg.exclude)]
             for name in filenames:
@@ -83,11 +155,15 @@ def scan(cfg: Config) -> dict[Path, os.stat_result]:
                 if wanted(p, root, cfg):
                     try:
                         st = p.stat()
+                    except FileNotFoundError:  # vanished during the walk: really gone
+                        continue
                     except OSError:
+                        failed.append(p)
                         continue
                     if st.st_size > 0:
                         found[p] = st
-    return found
+        roots[root] = RootScan(ROOT_PARTIAL if failed else ROOT_OK, failed)
+    return found, roots
 
 
 def file_hash(path: Path) -> str:
@@ -148,20 +224,37 @@ def _cached_vectors(conn: sqlite3.Connection, hashes: list[str]) -> dict[str, by
 
 
 def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] | None = None,
-         on_extract: Callable[[Path], None] | None = None) -> list[Job]:
+         on_extract: Callable[[Path], None] | None = None, allow_mass_delete: bool = False) -> list[Job]:
     """Diff the filesystem against the DB; apply renames/deletions; return files to (re)index.
 
     `paths` limits the scan to specific files (watcher); otherwise all configured folders.
+    Deletion rule: a file is deleted only when its root is available and its subtree was read
+    without errors; mass deletions per root are withheld unless `allow_mass_delete`.
     """
     if paths is None:
-        found = scan(cfg)
+        found, stats.roots = scan(cfg, conn)
         known = {Path(r["path"]): r for r in conn.execute("SELECT * FROM files")}
     else:
         found = {}
         for p in paths:
             root = next((f for f in cfg.folders if p.is_relative_to(f)), None)
-            if root and p.is_file() and wanted(p, root, cfg):
-                found[p] = p.stat()
+            if root is None:
+                continue
+            if root not in stats.roots:
+                state = root_state(conn, root)
+                stats.roots[root] = RootScan(state, [] if state == ROOT_OK else [root])
+            if root in stats.roots[root].failed:  # root unavailable (a single unreadable file doesn't count)
+                continue
+            try:
+                st = p.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:  # unreadable, not gone
+                stats.roots[root].status = ROOT_PARTIAL
+                stats.roots[root].failed.append(p)
+                continue
+            if stat.S_ISREG(st.st_mode) and wanted(p, root, cfg):
+                found[p] = st
         known = {}
         for p in paths:
             r = conn.execute("SELECT * FROM files WHERE path=?", (str(p),)).fetchone()
@@ -175,7 +268,17 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
         retry_empty = {r[0] for r in conn.execute(
             "SELECT id FROM files f WHERE type IN ('pdf', 'image') AND NOT EXISTS "
             "(SELECT 1 FROM chunks c WHERE c.file_id = f.id)")}
-    gone = {p: r for p, r in known.items() if p not in found}
+    unavailable = [f for rs in stats.roots.values() for f in rs.failed]
+    gone = {}
+    for p, r in known.items():
+        if p in found:
+            continue
+        if any(p.is_relative_to(f) for f in unavailable):  # can't tell: keep it (and never pair it as a rename)
+            root = next((f for f in stats.roots if p.is_relative_to(f)), None)
+            if root is not None:
+                stats.roots[root].kept += 1
+            continue
+        gone[p] = r
     gone_by_hash = {r["hash"]: r for r in gone.values()}
     jobs: list[Job] = []
     for p, st in sorted(found.items()):
@@ -206,9 +309,25 @@ def plan(conn: sqlite3.Connection, cfg: Config, stats: Stats, paths: list[Path] 
             stats.failed.append((str(p), err))
         jobs.append(Job(p, st, h, row["id"] if row else None, chunks, err))
 
+    if not allow_mass_delete:
+        for root in cfg.folders:
+            doomed = [p for p in gone if p.is_relative_to(root)]
+            total = conn.execute("SELECT count(*) FROM files WHERE path LIKE ? ESCAPE '\\'",
+                                 (_like_under(root),)).fetchone()[0]
+            if len(doomed) > cfg.mass_delete_min and len(doomed) > cfg.mass_delete_ratio * total:
+                for p in doomed:
+                    del gone[p]
+                stats.withheld[root] = len(doomed)
     for p, row in gone.items():
         db.delete_file(conn, row["id"])
         stats.deleted += 1
+    if paths is None:
+        for root, rs in stats.roots.items():
+            rec = root_record(conn, root)
+            rec["status"] = rs.status
+            if rs.status == ROOT_OK:
+                rec.update(dev=_device(root), last_ok=time.time())
+            db.set_meta(conn, f"root:{root}", json.dumps(rec))
     if cfg.ocr and paths is None:
         db.set_meta(conn, "ocr", "on")
     conn.commit()

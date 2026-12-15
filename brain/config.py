@@ -57,6 +57,9 @@ class Config:
     keep_alive: str | int | float = "2m"
     index_on_battery: bool = False
     ocr: bool = False
+    # Mass-deletion guard: withhold a root's deletions if they exceed BOTH limits (--allow-mass-delete).
+    mass_delete_ratio: float = 0.5
+    mass_delete_min: int = 20
     path: Path = CONFIG_PATH
 
     @property

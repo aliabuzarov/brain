@@ -16,6 +16,11 @@ app = typer.Typer(help="Local, private semantic search over your own files.", no
 console = Console()
 err_console = Console(stderr=True)
 
+# Exit codes (documented in README): 1 = error / no results, 3 = a folder was unavailable and
+# skipped (its index kept), 4 = deletions withheld by the mass-deletion guard.
+EXIT_ROOT_SKIPPED = 3
+EXIT_MASS_DELETE_WITHHELD = 4
+
 
 @app.callback()
 def _main() -> None:
@@ -48,7 +53,10 @@ def _ask_folders(cfg: config_mod.Config) -> None:
 
 
 @app.command()
-def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index and rebuild everything.")) -> None:
+def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index and rebuild everything."),
+          allow_mass_delete: bool = typer.Option(
+              False, "--allow-mass-delete", help="Apply deletions even if a folder loses most of its files.")
+          ) -> None:
     """Index configured folders (incremental: only new/changed files are embedded)."""
     from rich.progress import (BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn,
                                TimeElapsedColumn, TimeRemainingColumn)
@@ -86,7 +94,7 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
                 TimeElapsedColumn(), TextColumn("ETA"), TimeRemainingColumn())
         with Progress(*cols, console=console, transient=False) as prog:
             scan = prog.add_task("Scanning", total=None)
-            jobs = indexer.plan(conn, cfg, stats,
+            jobs = indexer.plan(conn, cfg, stats, allow_mass_delete=allow_mass_delete,
                                 on_extract=lambda p: prog.update(scan, description=f"Extracting {p.name[:40]}"))
             prog.update(scan, description=f"Scanned {stats.scanned} files", total=1, completed=1)
             total = sum(len(j.chunks) for j in jobs)
@@ -104,6 +112,24 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
         f"{stats.chunks_reused} reused")
     for path, err in stats.failed:
         console.print(f"[yellow]skipped[/] {path}: {err}")
+    skipped = {r: rs for r, rs in stats.roots.items() if rs.status != indexer.ROOT_OK}
+    for root, rs in skipped.items():
+        if rs.status == indexer.ROOT_PARTIAL and rs.failed != [root]:
+            console.print(f"[yellow]⚠ {root}: partial — {len(rs.failed)} unreadable path(s) skipped, "
+                          f"index preserved ({rs.kept} files)[/]")
+            for f in rs.failed[:5]:
+                console.print(f"    [dim]{f}[/]")
+        else:
+            console.print(f"[yellow]⚠ {root}: {rs.status} — skipped, index preserved ({rs.kept} files)[/]",
+                          soft_wrap=True)
+    for root, n in stats.withheld.items():
+        console.print(f"[yellow]⚠ {root}: {n} deletions withheld (more than "
+                      f"{cfg.mass_delete_ratio:.0%} of its files) — rerun with --allow-mass-delete if intended[/]",
+                      soft_wrap=True)
+    if skipped:
+        raise typer.Exit(EXIT_ROOT_SKIPPED)
+    if stats.withheld:
+        raise typer.Exit(EXIT_MASS_DELETE_WITHHELD)
 
 
 def parse_since(value: str | None) -> float | None:
@@ -201,6 +227,7 @@ def open_cmd(n: int = typer.Argument(1, help="Result number from the last search
     """Open result N of the last search at its page/slide/line."""
     import sys
 
+    from . import db, indexer
     from .opener import open_at
     from .search import load_last
 
@@ -209,6 +236,18 @@ def open_cmd(n: int = typer.Argument(1, help="Result number from the last search
         console.print(f"[red]No result #{n}[/] (last search had {len(results)}).")
         raise typer.Exit(1)
     r = results[n - 1]
+    cfg = _cfg()
+    root = next((f for f in cfg.folders if Path(r["path"]).is_relative_to(f)), None)
+    if root is not None:
+        conn = db.connect(cfg.db_path)
+        try:
+            state = indexer.root_state(conn, root)
+        finally:
+            conn.close()
+        if state != indexer.ROOT_OK:
+            console.print(f"[red]Can't open {Path(r['path']).name}:[/] its folder {root} is {state}. "
+                          "Mount or reconnect it and try again.", soft_wrap=True)
+            raise typer.Exit(EXIT_ROOT_SKIPPED)
     ran = open_at(r["path"], r["ftype"], r["kind"], r.get("focus") or r["start"], in_terminal=sys.stdout.isatty())
     console.print(f"[dim]{ran}[/]")
 
@@ -290,7 +329,7 @@ def status() -> None:
     """Index size, last run, models."""
     import time
 
-    from . import db
+    from . import db, indexer
     from .models.ollama import LocalInferenceError, validate_config
 
     cfg = _cfg()
@@ -304,7 +343,14 @@ def status() -> None:
     size = sum(p.stat().st_size for p in cfg.db_path.parent.glob(cfg.db_path.name + "*"))
 
     t = Table(show_header=False, box=None, padding=(0, 1))
-    t.add_row("[bold]folders[/]", "\n".join(map(str, cfg.folders)) or "[yellow]none[/]")
+    lines = []
+    for f in cfg.folders:
+        rec, live = indexer.root_record(conn, f), indexer.root_state(conn, f)
+        state = live if live != indexer.ROOT_OK else rec.get("status", "not indexed yet")
+        ok_at = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["last_ok"])) if "last_ok" in rec else "never"
+        colour = "green" if state == indexer.ROOT_OK else "yellow"
+        lines.append(f"{f}  [{colour}]{state}[/] [dim](last ok scan {ok_at})[/]")
+    t.add_row("[bold]folders[/]", "\n".join(lines) or "[yellow]none[/]")
     t.add_row("[bold]files[/]", f"{sum(c for _, c in by_type)}  ("
               + ", ".join(f"{c} {ty}" for ty, c in by_type) + ")")
     t.add_row("[bold]chunks[/]", str(n_chunks))

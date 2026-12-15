@@ -95,14 +95,24 @@ sudo pacman -S tesseract tesseract-data-eng tesseract-data-aze   # optional, for
 | `brain open 3` | Open result 3 of the last search: PDF at the page (Evince `-i`, zathura `-P`, okular `-p`), code/text in `$EDITOR` at the line (`nvim +N`, `code -g f:N`), PPTX/DOCX with the default app |
 | `brain ask "Zəncir qaydası nədir?"` | Answer from your notes using local generation, streamed with source citations in the question's language |
 | `brain ui` | The TUI: live results as you type, ↑/↓, Enter opens, Tab = ask mode, Esc quits |
-| `brain index` | Incremental index with progress bar + ETA. `--reindex` rebuilds from scratch |
+| `brain index` | Incremental index with progress bar + ETA. `--reindex` rebuilds from scratch, `--allow-mass-delete` see below |
 | `brain watch` | The watcher (normally run by systemd) |
-| `brain status` | Files, chunks, last index, models, DB size |
+| `brain status` | Folder availability + last ok scan, files, chunks, last index, models, DB size |
 | `brain doctor` | Checks Ollama's cloud policy and installed models using metadata, plus sqlite-vec, FTS5, viewers, editor and OCR |
 
 Search tips: typing without Azerbaijani letters works (`zencir qaydasi` finds *zəncir qaydası*);
 suffixed forms match (`törəmə` finds *törəməsini*); file names and section headings are
 searchable and weighted higher.
+
+**Unavailable folders never lose their index.** A folder that is missing, unmounted (its
+device changed and none of its indexed files are there) or partly unreadable is skipped:
+nothing under it, or under the unreadable subfolders, is deleted, and it stays searchable.
+If a scan would delete more than half of a folder's indexed files *and* more than 20 files
+(`mass_delete_ratio`, `mass_delete_min`), those deletions are withheld until you run
+`brain index --allow-mass-delete`. The watcher follows the same rules.
+
+Exit codes: `0` ok · `1` error, or no search results · `3` a folder was unavailable and
+skipped (also `brain open` on such a folder) · `4` deletions withheld by the mass-deletion guard.
 
 ## Config — `~/.config/brain/config.toml`
 
@@ -117,6 +127,8 @@ ollama_url = "http://127.0.0.1:11434"
 keep_alive = "2m"
 index_on_battery = false      # watcher waits for AC power
 ocr = false                   # tesseract for scanned PDF pages + .png/.jpg
+mass_delete_ratio = 0.5       # withhold a folder's deletions above this share of its files…
+mass_delete_min = 20          # …and above this many files (override: --allow-mass-delete)
 ```
 
 Supported: PDF (pages, TOC section titles), PPTX (slides, titles, tables, speaker notes),
