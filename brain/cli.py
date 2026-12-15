@@ -211,6 +211,8 @@ def search(
     since: str = typer.Option(None, "--since", "-s", help="Modified since: 7d, 2w, 3m, 1y or 2026-09-01."),
     limit: int = typer.Option(10, "--limit", "-k"),
     plain: bool = typer.Option(False, "--plain", help="One line per result (for dmenu/Walker)."),
+    save_to: Path = typer.Option(None, "--save-to", help="Write results here instead of the per-user default "
+                                 "(use one file per session, e.g. from Walker)."),
 ) -> None:
     """Hybrid (semantic + keyword) search. Then `brain open N` opens result N."""
     from .search import Filters, SearchBackendError, save_last
@@ -225,7 +227,7 @@ def search(
                             on_backend_warning=_partial_results)
     except SearchBackendError as e:
         raise _search_failed(e) from None
-    save_last(results)
+    save_last(results, save_to, query=query)
     if plain:
         for r in results:
             print(f"{r.name} · {r.location} — {' '.join(r.snippet.split())[:140]}")
@@ -237,15 +239,17 @@ def search(
 
 
 @app.command("open")
-def open_cmd(n: int = typer.Argument(1, help="Result number from the last search.")) -> None:
+def open_cmd(n: int = typer.Argument(1, help="Result number from the last search."),
+             from_: Path = typer.Option(None, "--from", help="Results file written by `search --save-to`.")
+             ) -> None:
     """Open result N of the last search at its page/slide/line."""
     import sys
 
     from . import db, indexer
     from .opener import open_at
-    from .search import load_last
+    from .search import load_last, stale
 
-    results = load_last()
+    results = load_last(from_)
     if not 1 <= n <= len(results):
         console.print(f"[red]No result #{n}[/] (last search had {len(results)}).")
         raise typer.Exit(1)
@@ -262,6 +266,10 @@ def open_cmd(n: int = typer.Argument(1, help="Result number from the last search
             console.print(f"[red]Can't open {Path(r['path']).name}:[/] its folder {root} is {state}. "
                           "Mount or reconnect it and try again.", soft_wrap=True)
             raise typer.Exit(EXIT_ROOT_SKIPPED)
+    if stale(r):
+        console.print(f"[red]{Path(r['path']).name} changed since this search[/] — its page/line may have "
+                      "moved. Search again.", soft_wrap=True)
+        raise typer.Exit(1)
     ran = open_at(r["path"], r["ftype"], r["kind"], r.get("focus") or r["start"], in_terminal=sys.stdout.isatty())
     console.print(f"[dim]{ran}[/]")
 
@@ -307,7 +315,7 @@ def ask(
         return
     console.print()
     if sources:
-        save_last(sources)
+        save_last(sources, query=question)
         console.print("\n[bold]Sources[/] [dim](brain open N)[/]")
         for i, r in enumerate(sources, start=1):
             console.print(f" [cyan]{i}[/] {tag(r)}" + (f" [dim]{r.heading[:60]}[/]" if r.heading else ""))

@@ -15,6 +15,8 @@ def _isolate(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "cfg/config.toml")
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    (tmp_path / "run").mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))  # search results files
 
 
 @pytest.fixture

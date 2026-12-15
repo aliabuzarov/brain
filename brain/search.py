@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import bisect
 import json
+import os
 import re
 import sqlite3
+import tempfile
+import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -279,17 +282,54 @@ def _search(conn, embedder, query, k, filters, on_inference_unavailable, on_back
     return out
 
 
-def _last_path() -> Path:
-    return config.DATA_DIR / "last_results.json"
+def results_path() -> Path:
+    """Default results file for `search` → `open N`: $XDG_RUNTIME_DIR/brain/ (per user, tmpfs,
+    cleared at logout), else the data dir. Walker passes its own per-invocation file instead."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) / "brain" if runtime and Path(runtime).is_dir() else config.DATA_DIR
+    return base / "last_results.json"
 
 
-def save_last(results: list[Result], path: Path | None = None) -> None:
-    path = path or _last_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+def save_last(results: list[Result], path: Path | None = None, query: str = "") -> None:
+    """Atomically write a results file (temp file in the same dir → os.replace), mode 0600.
+    Each entry records the file's mtime/size at search time so `open` can refuse stale ones."""
+    path = path or results_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     keep = ("path", "ftype", "kind", "start", "end", "heading", "focus")
-    path.write_text(json.dumps([{k: v for k, v in asdict(r).items() if k in keep} for r in results]))
+    entries = []
+    for r in results:
+        entry = {k: v for k, v in asdict(r).items() if k in keep}
+        try:
+            st = os.stat(r.path)
+            entry.update(mtime=st.st_mtime, size=st.st_size)
+        except OSError:
+            entry.update(mtime=None, size=None)
+        entries.append(entry)
+    data = json.dumps({"query": query, "saved_at": time.time(), "results": entries})
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # created with mode 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def load_last(path: Path | None = None) -> list[dict]:
-    path = path or _last_path()
-    return json.loads(path.read_text()) if path.exists() else []
+    path = path or results_path()
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text())
+    return data["results"] if isinstance(data, dict) else data  # list: file written before results metadata
+
+
+def stale(entry: dict) -> bool:
+    """Has the file changed (or vanished) since the search that produced this entry?"""
+    if "mtime" not in entry:
+        return False  # legacy entry without a stamp
+    try:
+        st = os.stat(entry["path"])
+    except OSError:
+        return True
+    return (st.st_mtime, st.st_size) != (entry["mtime"], entry["size"])

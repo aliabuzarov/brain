@@ -1,12 +1,15 @@
 #!/bin/bash
 # brain search from Walker (dmenu mode): type a query → pick a result → opens at the page/line.
+# Each invocation has its own results file, so concurrent searches never open each other's hits.
 set -euo pipefail
 q=$(walker --dmenu --inputonly --placeholder "Search your notes…") || exit 0
 [[ -z ${q// } ]] && exit 0
-err=$(mktemp)
-trap 'rm -f "$err"' EXIT
+tmpdir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+err=$(mktemp "$tmpdir/brain-walker-err.XXXXXX")
+res=$(mktemp "$tmpdir/brain-walker-res.XXXXXX")
+trap 'rm -f "$err" "$res"' EXIT
 rc=0
-results=$(brain search --plain --limit 15 "$q" 2>"$err") || rc=$?
+results=$(brain search --plain --limit 15 --save-to "$res" "$q" 2>"$err") || rc=$?
 if (( rc != 0 )); then  # e.g. 5 = a search index failed; never shown as "no results"
   notify-send -u critical -a brain "brain search failed" "$(tail -n 1 "$err")"
   exit "$rc"
@@ -19,5 +22,8 @@ if [[ -z $results ]]; then
   exit 0
 fi
 i=$(printf '%s\n' "$results" | walker --dmenu --index --placeholder "$q") || exit 0
-rm -f "$err"
-[[ -n $i ]] && exec brain open $((i + 1))
+[[ -z $i ]] && exit 0
+if ! out=$(brain open --from "$res" $((i + 1)) 2>&1); then
+  notify-send -a brain "brain" "$(tail -n 1 <<<"$out")"
+  exit 1
+fi

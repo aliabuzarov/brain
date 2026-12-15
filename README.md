@@ -92,7 +92,7 @@ sudo pacman -S tesseract tesseract-data-eng tesseract-data-aze   # optional, for
 | Command | What it does |
 |---|---|
 | `brain search "where did we prove the chain rule"` | Hybrid search. Filters: `--type pdf`, `--folder ~/Uni/Calc`, `--since 2w` / `--since 2026-09-01`, `-k 20` |
-| `brain open 3` | Open result 3 of the last search: PDF at the page (Evince `-i`, zathura `-P`, okular `-p`), code/text in `$EDITOR` at the line (`nvim +N`, `code -g f:N`), PPTX/DOCX with the default app |
+| `brain open 3` | Open result 3 of the last search (`--from FILE` with `search --save-to FILE` keeps sessions separate; results live in `$XDG_RUNTIME_DIR/brain/`, mode 0600, and `open` refuses a file changed since the search): PDF at the page (Evince `-i`, zathura `-P`, okular `-p`), code/text in `$EDITOR` at the line (`nvim +N`, `code -g f:N`), PPTX/DOCX with the default app |
 | `brain ask "Zəncir qaydası nədir?"` | Answer from your notes using local generation, streamed with source citations in the question's language |
 | `brain ui` | The TUI: live results as you type, ↑/↓, Enter opens, Tab = ask mode, Esc quits |
 | `brain index` | Incremental index with progress bar + ETA. `--reindex` rebuilds from scratch, `--allow-mass-delete` see below |
