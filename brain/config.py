@@ -29,16 +29,9 @@ exclude = ["node_modules", ".venv", ".git", "__pycache__", "dist", "build", "*.m
 # Supported: pdf, pptx, docx, md, txt, ipynb, code (.py .cpp .h .c .js .ts .sql .java .go .rs)
 types = []
 
-# "<provider>:<model>". Changing the embedder requires a full re-index.
+# Local Ollama models only. Changing the embedder requires a full re-index.
 embedder = "ollama:bge-m3"
 llm = "ollama:{llm}"
-
-# Optional cloud LLM, used ONLY by `brain ask --cloud` (never for embeddings).
-# e.g. "anthropic:claude-haiku-5-5" or "openai:gpt-4o-mini". Keys come from
-# ANTHROPIC_API_KEY / OPENAI_API_KEY env vars or the *_api_key fields below.
-cloud_llm = ""
-anthropic_api_key = ""
-openai_api_key = ""
 
 ollama_url = "http://localhost:11434"
 keep_alive = "2m"          # how long Ollama keeps a model in RAM after use
@@ -59,11 +52,9 @@ class Config:
     types: list[str] = field(default_factory=list)
     embedder: str = "ollama:bge-m3"
     llm: str = f"ollama:{DEFAULT_LLM}"
-    cloud_llm: str = ""
-    anthropic_api_key: str = ""
-    openai_api_key: str = ""
+    inference_config_error: str | None = field(default=None, init=False)
     ollama_url: str = "http://localhost:11434"
-    keep_alive: str = "2m"
+    keep_alive: str | int | float = "2m"
     index_on_battery: bool = False
     ocr: bool = False
     path: Path = CONFIG_PATH
@@ -73,8 +64,9 @@ class Config:
         return DATA_DIR / "brain.db"
 
 
-def ensure_config(path: Path = CONFIG_PATH) -> bool:
+def ensure_config(path: Path | None = None) -> bool:
     """Create the config from the template if missing. Returns True if created."""
+    path = CONFIG_PATH if path is None else path
     if path.exists():
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,16 +74,31 @@ def ensure_config(path: Path = CONFIG_PATH) -> bool:
     return True
 
 
-def load(path: Path = CONFIG_PATH) -> Config:
+def load(path: Path | None = None) -> Config:
+    path = CONFIG_PATH if path is None else path
     ensure_config(path)
-    raw = tomllib.loads(path.read_text())
     cfg = Config(path=path)
+    try:
+        raw = tomllib.loads(path.read_text())
+    except (tomllib.TOMLDecodeError, UnicodeError):
+        cfg.inference_config_error = "Brain configuration is invalid. Fix the TOML syntax to enable local inference."
+        return cfg
+    except OSError:
+        cfg.inference_config_error = "Brain configuration could not be read."
+        return cfg
     for key, value in raw.items():
-        if hasattr(cfg, key) and key != "path":
+        if key in Config.__dataclass_fields__ and key not in {"folders", "path", "inference_config_error"}:
             setattr(cfg, key, value)
-    cfg.folders = [Path(f).expanduser().resolve() for f in raw.get("folders", [])]
-    cfg.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY") or cfg.anthropic_api_key
-    cfg.openai_api_key = os.environ.get("OPENAI_API_KEY") or cfg.openai_api_key
+    folders = raw.get("folders", [])
+    if not isinstance(folders, list) or not all(isinstance(folder, str) for folder in folders):
+        cfg.inference_config_error = "Brain configuration requires folders to be a list of paths."
+    else:
+        try:
+            cfg.folders = [Path(folder).expanduser().resolve() for folder in folders]
+        except (OSError, RuntimeError, ValueError):
+            cfg.inference_config_error = "Brain configuration contains an invalid folder path."
+    if any(raw.get(key, "") != "" for key in ("cloud_llm", "anthropic_api_key", "openai_api_key")):
+        cfg.inference_config_error = "Legacy cloud configuration is unsupported. Remove the cloud model and API key settings."
     return cfg
 
 

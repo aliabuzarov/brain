@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import typer
@@ -10,8 +11,10 @@ from rich.table import Table
 
 from . import config as config_mod
 
-app = typer.Typer(help="Local, private semantic search over your own files.", no_args_is_help=True)
+app = typer.Typer(help="Local, private semantic search over your own files.", no_args_is_help=True,
+                  pretty_exceptions_show_locals=False)
 console = Console()
+err_console = Console(stderr=True)
 
 
 @app.callback()
@@ -21,7 +24,7 @@ def _main() -> None:
 
 def _cfg() -> config_mod.Config:
     if config_mod.ensure_config():
-        console.print(f"[dim]Created config at {config_mod.CONFIG_PATH}[/]")
+        err_console.print(f"[dim]Created config at {config_mod.CONFIG_PATH}[/]")
     return config_mod.load()
 
 
@@ -52,8 +55,15 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
 
     from . import db, indexer, power
     from .models.embedder import make_embedder
+    from .models.ollama import LocalInferenceError
 
     cfg = _cfg()
+    try:
+        emb = make_embedder(cfg)
+        emb.verify()
+    except LocalInferenceError as e:
+        err_console.print(f"[red]Indexing blocked.[/] {e}")
+        raise typer.Exit(1) from None
     if not cfg.folders:
         _ask_folders(cfg)
     indexer.low_priority()
@@ -62,13 +72,12 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
 
     with indexer.Lock():
         conn = db.connect(cfg.db_path)
-        emb = make_embedder(cfg)
         if reindex:
             db.reset(conn)
         try:
             indexer.check_embedder(conn, emb)
-        except indexer.EmbedderChanged as e:
-            if not typer.confirm(f"Embedder changed ({e.old} → {e.new}). Rebuild the whole index?"):
+        except indexer.EmbedderChanged:
+            if not typer.confirm("Embedder changed. Rebuild the whole index?"):
                 raise typer.Exit(1)
             db.reset(conn)
 
@@ -83,7 +92,11 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
             total = sum(len(j.chunks) for j in jobs)
             if jobs:
                 task = prog.add_task(f"Embedding {len(jobs)} files", total=total)
-                indexer.store(conn, emb, jobs, stats, progress=lambda n: prog.advance(task, n))
+                try:
+                    indexer.store(conn, emb, jobs, stats, progress=lambda n: prog.advance(task, n))
+                except LocalInferenceError as e:
+                    err_console.print(f"[red]Indexing stopped.[/] {e}")
+                    raise typer.Exit(1) from None
 
     console.print(
         f"[green]Done.[/] {stats.added} added, {stats.updated} updated, {stats.renamed} renamed, "
@@ -110,24 +123,29 @@ def parse_since(value: str | None) -> float | None:
         raise typer.BadParameter("use e.g. 7d, 2w, 3m, 1y or 2026-09-01") from None
 
 
-def open_index(cfg: config_mod.Config, need_embedder: bool = True):
+def _keyword_only(reason: str) -> None:
+    err_console.print(f"[yellow]Keyword search only. {reason}[/]")
+
+
+def open_index(cfg: config_mod.Config, need_embedder: bool = True, *,
+               on_inference_unavailable: Callable[[str], None] = _keyword_only):
     """(conn, embedder or None). Falls back to keyword-only search if Ollama is unavailable."""
     from . import db
     from .models.embedder import make_embedder
+    from .models.ollama import LocalInferenceError
 
     conn = db.connect(cfg.db_path)
     if not need_embedder:
         return conn, None
-    emb = make_embedder(cfg)
-    stored = db.get_meta(conn, "embedder")
-    if stored and stored != emb.name:
-        console.print(f"[yellow]Index was built with {stored} but config says {emb.name} — "
-                      f"run `brain index` to rebuild. Using keyword search only.[/]")
-        return conn, None
     try:
-        emb.embed(["ping"])
-    except Exception as e:
-        console.print(f"[yellow]Embedder unavailable ({type(e).__name__}); keyword search only.[/]")
+        emb = make_embedder(cfg)
+        stored = db.get_meta(conn, "embedder")
+        if stored and stored != emb.name:
+            on_inference_unavailable("Index was built with a different embedder. Run `brain index` to rebuild.")
+            return conn, None
+        emb.verify()
+    except LocalInferenceError as e:
+        on_inference_unavailable(str(e))
         return conn, None
     return conn, emb
 
@@ -166,7 +184,7 @@ def search(
     conn, emb = open_index(cfg)
     filt = Filters(types=type_ or None, folder=folder.expanduser().resolve() if folder else None,
                    since=parse_since(since))
-    results = do_search(conn, emb, query, k=limit, filters=filt)
+    results = do_search(conn, emb, query, k=limit, filters=filt, on_inference_unavailable=_keyword_only)
     save_last(results)
     if plain:
         for r in results:
@@ -206,28 +224,32 @@ def ui() -> None:
 @app.command()
 def ask(
     question: str = typer.Argument(..., help="Question about your notes (English or Azerbaijani)."),
-    cloud: bool = typer.Option(False, "--cloud", help="Use cloud_llm from config instead of the local model."),
     k: int = typer.Option(5, "--sources", "-k", help="Number of excerpts to give the model."),
 ) -> None:
-    """Answer from your notes with citations (local LLM; --cloud optional)."""
+    """Answer from your notes with citations using a local model."""
     from .models.llm import make_llm
+    from .models.ollama import LocalInferenceError
     from .rag import ask as do_ask
     from .rag import tag
     from .search import save_last
 
     cfg = _cfg()
-    if cloud and not cfg.cloud_llm:
-        console.print("[red]cloud_llm is not set in config.[/]")
-        raise typer.Exit(1)
-    llm = make_llm(cfg.cloud_llm if cloud else cfg.llm, cfg)
-    conn, emb = open_index(cfg)
-    sources, stream = do_ask(conn, emb, llm, question, k=k)
-    console.print(f"[dim]{llm.name} · {len(sources)} sources[/]\n")
     try:
+        llm = make_llm(cfg.llm, cfg)
+        llm.verify()
+        conn, emb = open_index(cfg)
+        try:
+            sources, stream = do_ask(conn, emb, llm, question, k=k)
+        finally:
+            conn.close()
+        console.print(f"[dim]{llm.name} · {len(sources)} sources[/]\n")
         for piece in stream:
             console.out(piece, end="", highlight=False)
+    except LocalInferenceError as e:
+        err_console.print(f"[red]Answer unavailable.[/] {e}")
+        raise typer.Exit(1) from None
     except KeyboardInterrupt:
-        pass
+        return
     console.print()
     if sources:
         save_last(sources)
@@ -243,16 +265,22 @@ def watch(verbose: bool = typer.Option(False, "-v", "--verbose")) -> None:
 
     from . import indexer, watcher
     from .models.embedder import make_embedder
+    from .models.ollama import LocalInferenceError
 
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO,
                         format="%(levelname)s %(message)s")  # journald adds timestamps
     cfg = _cfg()
+    try:
+        emb = make_embedder(cfg)
+    except LocalInferenceError as e:
+        err_console.print(f"[red]Watcher blocked.[/] {e}")
+        raise typer.Exit(1) from None
     if not cfg.folders:
         console.print("[red]No folders configured.[/] Run `brain index` first.")
         raise typer.Exit(1)
     indexer.low_priority()
     try:
-        watcher.run(cfg, make_embedder(cfg))
+        watcher.run(cfg, emb)
     except KeyboardInterrupt:
         pass
 
@@ -263,6 +291,7 @@ def status() -> None:
     import time
 
     from . import db
+    from .models.ollama import LocalInferenceError, validate_config
 
     cfg = _cfg()
     conn = db.connect(cfg.db_path)
@@ -282,9 +311,15 @@ def status() -> None:
     if empty or failed:
         t.add_row("[bold]no text[/]", f"{empty} files without extractable text (scans?), {failed} failed")
     t.add_row("[bold]last index[/]", time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) if last else "never")
-    t.add_row("[bold]embedder[/]", f"{db.get_meta(conn, 'embedder') or cfg.embedder} "
-              f"(dim {db.get_meta(conn, 'dim') or '?'})")
-    t.add_row("[bold]llm[/]", cfg.llm + (f"  · cloud: {cfg.cloud_llm}" if cfg.cloud_llm else ""))
+    try:
+        validate_config(cfg)
+    except LocalInferenceError as e:
+        t.add_row("[bold]inference[/]", str(e))
+    else:
+        stored = db.get_meta(conn, "embedder")
+        embedder = "index built with a different embedder" if stored and stored != cfg.embedder else cfg.embedder
+        t.add_row("[bold]embedder[/]", f"{embedder} (dim {db.get_meta(conn, 'dim') or '?'})")
+        t.add_row("[bold]llm[/]", cfg.llm)
     t.add_row("[bold]database[/]", f"{cfg.db_path}  ({size / 1e6:.1f} MB)")
     console.print(t)
 

@@ -4,7 +4,9 @@ Local, private semantic search over your own files: lecture PDFs, slides, notes,
 textbooks. Ask in plain English or Azerbaijani, get the file + page/slide/line, and open it
 right there. Optionally get an answer written from your notes, with citations.
 
-Everything runs on your laptop (Ollama + SQLite). No API keys needed.
+Search runs on your laptop with SQLite and a trusted local Ollama daemon. Brain sends
+inference inputs only after verifying that Ollama has disabled cloud features and that
+the selected model is installed locally.
 
 ```
 watched folders ─► watcher (inotify) ─► extract ─► chunk ─► embed (Ollama bge-m3) ─► SQLite
@@ -36,6 +38,7 @@ sudo pacman -S tesseract tesseract-data-eng tesseract-data-aze   # optional, for
    [Service]
    ExecStart=/usr/bin/ollama serve
    Environment=OLLAMA_HOST=127.0.0.1:11434
+   Environment=OLLAMA_NO_CLOUD=1
    Environment=OLLAMA_KEEP_ALIVE=2m
    Environment=OLLAMA_MAX_LOADED_MODELS=1
    Environment=OLLAMA_IGPU_ENABLE=1      # Ollama skips integrated GPUs unless told otherwise
@@ -90,12 +93,12 @@ sudo pacman -S tesseract tesseract-data-eng tesseract-data-aze   # optional, for
 |---|---|
 | `brain search "where did we prove the chain rule"` | Hybrid search. Filters: `--type pdf`, `--folder ~/Uni/Calc`, `--since 2w` / `--since 2026-09-01`, `-k 20` |
 | `brain open 3` | Open result 3 of the last search: PDF at the page (Evince `-i`, zathura `-P`, okular `-p`), code/text in `$EDITOR` at the line (`nvim +N`, `code -g f:N`), PPTX/DOCX with the default app |
-| `brain ask "Zəncir qaydası nədir?"` | Answer from your notes only, streamed, cited as `[file, p. N]`; replies in the question's language; says so if it isn't in your notes. `--cloud` uses `cloud_llm` |
+| `brain ask "Zəncir qaydası nədir?"` | Answer from your notes using local generation, streamed with source citations in the question's language |
 | `brain ui` | The TUI: live results as you type, ↑/↓, Enter opens, Tab = ask mode, Esc quits |
 | `brain index` | Incremental index with progress bar + ETA. `--reindex` rebuilds from scratch |
 | `brain watch` | The watcher (normally run by systemd) |
 | `brain status` | Files, chunks, last index, models, DB size |
-| `brain doctor` | Checks Ollama, models, sqlite-vec extension loading, FTS5 trigram, viewer, editor, OCR |
+| `brain doctor` | Checks Ollama's cloud policy and installed models using metadata, plus sqlite-vec, FTS5, viewers, editor and OCR |
 
 Search tips: typing without Azerbaijani letters works (`zencir qaydasi` finds *zəncir qaydası*);
 suffixed forms match (`törəmə` finds *törəməsini*); file names and section headings are
@@ -110,10 +113,7 @@ exclude = ["node_modules", ".venv", ".git", "__pycache__", "dist", "build", "*.m
 types = []                    # e.g. ["pdf", "pptx"]; empty = all supported
 embedder = "ollama:bge-m3"
 llm = "ollama:qwen3.5:4b"
-cloud_llm = ""                # e.g. "anthropic:claude-haiku-5-5" or "openai:gpt-4o-mini"
-anthropic_api_key = ""        # or ANTHROPIC_API_KEY / OPENAI_API_KEY env vars
-openai_api_key = ""
-ollama_url = "http://localhost:11434"
+ollama_url = "http://127.0.0.1:11434"
 keep_alive = "2m"
 index_on_battery = false      # watcher waits for AC power
 ocr = false                   # tesseract for scanned PDF pages + .png/.jpg
@@ -126,18 +126,32 @@ line ranges), and with `ocr = true` scanned PDFs and images.
 
 Your files are only ever **read**. The index lives in `~/.local/share/brain/brain.db`.
 
+## Local inference
+
+Point `ollama_url` directly at the trusted Ollama service on this machine. Use an HTTP
+loopback address such as `http://127.0.0.1:11434` or `http://[::1]:11434`. Brain maps
+`localhost` to `127.0.0.1` without DNS. Use a direct listener without a forwarding proxy
+or tunnel. Brain ignores environment proxies and rejects redirects. The Ollama listener
+is part of the local trust boundary.
+
+Set `OLLAMA_NO_CLOUD=1` on the Ollama service and restart it, or use the daemon's
+`disable_ollama_cloud` setting. Run `brain doctor` to verify the live policy and models.
+Brain expects Ollama to report `cloud.disabled=true` with an environment or configuration
+source. If Brain cannot verify the embedder, existing keyword search remains available.
+Indexing requires a verified embedder, and answers require a verified generation model.
+See [Ollama's cloud settings](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features).
+
+For older Brain configs, remove any nonempty `cloud_llm`, `anthropic_api_key`, and
+`openai_api_key` settings and change remote model specs to installed `ollama:<model>`
+specs. Empty entries from the old template are accepted. Brain reports invalid legacy
+settings without displaying their values or rewriting the config.
+
 ## Swapping models
 
-Both models sit behind small interfaces (`brain/models/embedder.py`, `brain/models/llm.py`)
-selected by `"provider:model"`:
-
-- **LLM**: change `llm = "ollama:<model>"` (after `ollama pull <model>`). No re-index needed.
-  Cloud for `ask` only: set `cloud_llm` + key, run `brain ask --cloud "…"`.
-- **Embedder**: change `embedder = "ollama:<model>"` (or `"openai:text-embedding-3-small"`,
-  which sends your text to OpenAI — only if you choose it). The DB stores which embedder built
-  it; `brain index` will ask before rebuilding. Search falls back to keyword-only until then.
-- **New provider**: add a class with `name`, `dim`, `embed()` (or `name`, `stream()`) and a
-  branch in `make_embedder` / `make_llm`.
+- Change `llm = "ollama:<model>"` to select an installed generation model. The index can be reused.
+- Change `embedder = "ollama:<model>"` to select an installed embedding model. The DB records
+  which embedder built it, and `brain index` asks before rebuilding. Search uses keyword results
+  until the configured embedder matches the index.
 
 Why these defaults: bge-m3 is multilingual and puts an Azerbaijani sentence close to its English
 translation (cosine 0.65 vs 0.35 for unrelated text). qwen3.5:4b was the only one of
@@ -173,5 +187,5 @@ rm -r ~/.local/share/brain ~/.config/brain          # index + config (your files
 
 `uv run pytest` — extractors, chunker, RRF fusion, search (folding, trigram, filters, dedupe),
 incremental indexing (edits, renames, deletes, duplicates, embedder change), the watcher
-(live inotify, battery deferral), OCR, and the ask pipeline. Tests use a fake embedder and a
-temp DB; they never touch your real index.
+(live inotify, battery deferral), OCR, the ask pipeline, and local-only inference. Tests use
+temporary databases, fake models, and intercepted inference transport.

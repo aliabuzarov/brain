@@ -6,28 +6,13 @@ import shutil
 import sqlite3
 import subprocess
 
-import httpx
-
 from . import opener, power
 from .config import Config
+from .models.embedder import make_embedder
+from .models.llm import make_llm
+from .models.ollama import LocalInferenceError, validate_config
 
 OK, WARN, FAIL = "ok", "warn", "fail"
-
-
-def _ollama_models(cfg: Config) -> list[str] | None:
-    try:
-        r = httpx.get(f"{cfg.ollama_url}/api/tags", timeout=3)
-        r.raise_for_status()
-    except httpx.HTTPError:
-        return None
-    return [m["name"] for m in r.json().get("models", [])]
-
-
-def _has_model(installed: list[str], spec: str) -> bool:
-    name = spec.split(":", 1)[1]
-    if ":" not in name:
-        name += ":latest"
-    return name in installed
 
 
 def run(cfg: Config) -> list[tuple[str, str, str]]:
@@ -59,24 +44,19 @@ def run(cfg: Config) -> list[tuple[str, str, str]]:
     except sqlite3.Error as e:
         add(FAIL, "fts5", str(e))
 
-    # Ollama
-    models = _ollama_models(cfg)
-    if models is None:
-        add(FAIL, "ollama", f"not reachable at {cfg.ollama_url} (systemctl --user start ollama)")
+    # Use the same metadata checks as inference, with no inference requests.
+    try:
+        endpoint = validate_config(cfg)
+    except LocalInferenceError as e:
+        add(FAIL, "ollama", str(e))
     else:
-        ver = httpx.get(f"{cfg.ollama_url}/api/version", timeout=3).json().get("version", "?")
-        add(OK, "ollama", f"v{ver} at {cfg.ollama_url}, keep_alive={cfg.keep_alive}")
-        for role, spec in (("embedder", cfg.embedder), ("llm", cfg.llm)):
-            if spec.startswith("ollama:"):
-                ok = _has_model(models, spec)
-                add(OK if ok else FAIL, role,
-                    spec if ok else f"{spec} not pulled (ollama pull {spec.split(':', 1)[1]})")
+        for role, model in (("embedder", make_embedder(cfg)), ("llm", make_llm(cfg.llm, cfg))):
+            try:
+                model.verify()
+            except LocalInferenceError as e:
+                add(FAIL, role, str(e))
             else:
-                add(OK, role, spec)
-    if cfg.cloud_llm:
-        provider = cfg.cloud_llm.split(":", 1)[0]
-        key = {"anthropic": cfg.anthropic_api_key, "openai": cfg.openai_api_key}.get(provider)
-        add(OK if key else WARN, "cloud_llm", cfg.cloud_llm + ("" if key else " (no API key set)"))
+                add(OK, role, f"{model.name} verified at {endpoint} with Ollama cloud features disabled")
 
     # Openers
     app, jump = opener.pdf_viewer()

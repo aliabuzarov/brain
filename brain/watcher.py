@@ -19,7 +19,7 @@ from watchdog.observers import Observer
 
 from . import db, indexer, power
 from .config import Config
-from .models.embedder import Embedder
+from .models.embedder import Embedder, OllamaEmbedder
 
 DEBOUNCE = 5.0
 log = logging.getLogger("brain.watch")
@@ -96,6 +96,8 @@ def index_batch(cfg: Config, embedder: Embedder, paths: list[Path] | None) -> in
     """paths=None → full reconcile of all folders."""
     stats = indexer.Stats()
     with indexer.Lock():
+        if isinstance(embedder, OllamaEmbedder):
+            embedder.verify()
         conn = db.connect(cfg.db_path)
         try:
             indexer.check_embedder(conn, embedder)
@@ -161,7 +163,12 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
                     log.info("%d changed path(s): %s", len(paths), _summary(stats))
                     for p, err in stats.failed:
                         log.warning("skipped %s: %s", p, err)
-            except RuntimeError as e:  # lock held by `brain index`, or Ollama down: retry later
+            except indexer.EmbedderChanged:
+                log.warning("index embedder differs from the configured embedder — run `brain index`")
+                if batch:
+                    collector.put_back(*batch)
+                stop.wait(30)
+            except RuntimeError as e:  # lock held by `brain index`, or Ollama unavailable: retry later
                 log.warning("%s — will retry", e)
                 if batch:
                     collector.put_back(*batch)

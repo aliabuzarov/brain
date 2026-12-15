@@ -58,6 +58,7 @@ class BrainApp(App):
         self.cfg = config_mod.load()
         self.conn, self.embedder = None, None
         self._open_index = open_index
+        self._embedding_issue: str | None = None
         self.results: list[Result] = []
         self.mode = "search"
         self._seq = 0
@@ -76,17 +77,15 @@ class BrainApp(App):
 
     @work(thread=True, exclusive=True, group="init")
     def connect(self) -> None:
-        """Open the DB and warm up the embedder (loads bge-m3 into Ollama) off the UI thread."""
-        import io
-        import contextlib
-
-        with contextlib.redirect_stdout(io.StringIO()):  # open_index prints warnings via rich
-            conn, emb = self._open_index(self.cfg, need_embedder=True)
+        """Open the DB and verify the embedder off the UI thread."""
+        issues: list[str] = []
+        conn, emb = self._open_index(self.cfg, on_inference_unavailable=issues.append)
         # sqlite connections are bound to their creating thread; reopen per worker instead
         conn.close()
         self.embedder = emb
-        if emb is None:
-            self.call_from_thread(self.set_status, "Embedder unavailable — keyword search only")
+        if issues:
+            self._embedding_issue = issues[0]
+            self.call_from_thread(self.set_status, f"Keyword search only. {issues[0]}")
 
     def set_status(self, msg: str) -> None:
         self.query_one("#status", Static).update(msg)
@@ -109,13 +108,15 @@ class BrainApp(App):
 
         t = time.time()
         conn = db.connect(self.cfg.db_path)
+        issues: list[str] = []
         try:
-            results = search(conn, self.embedder, query, k=20)
+            results = search(conn, self.embedder, query, k=20, on_inference_unavailable=issues.append)
         finally:
             conn.close()
-        self.call_from_thread(self.show_results, results, time.time() - t, seq)
+        issue = issues[0] if issues else self._embedding_issue
+        self.call_from_thread(self.show_results, results, time.time() - t, seq, issue)
 
-    def show_results(self, results: list[Result], took: float, seq: int) -> None:
+    def show_results(self, results: list[Result], took: float, seq: int, inference_issue: str | None = None) -> None:
         if seq != self._seq:
             return
         self.results = results
@@ -124,6 +125,9 @@ class BrainApp(App):
         ol.add_options([_option(i, r) for i, r in enumerate(results)])
         if results:
             ol.highlighted = 0
+        if inference_issue:
+            self.set_status(f"Keyword search only. {inference_issue}")
+        elif results:
             self.set_status(f"{len(results)} results · {took * 1000:.0f} ms · "
                             "↑↓ select · Enter open · Tab ask · Esc quit")
 
@@ -172,15 +176,22 @@ class BrainApp(App):
     def run_ask(self, question: str) -> None:
         from . import db
         from .models.llm import make_llm
+        from .models.ollama import LocalInferenceError
         from .rag import ask, tag
 
+        md = self.query_one("#answer", Markdown)
+        try:
+            llm = make_llm(self.cfg.llm, self.cfg)
+            llm.verify()
+        except LocalInferenceError as e:
+            self.call_from_thread(md.update, f"**Answer unavailable.** {e}")
+            return
         conn = db.connect(self.cfg.db_path)
         try:
-            sources, stream = ask(conn, self.embedder, make_llm(self.cfg.llm, self.cfg), question)
+            sources, stream = ask(conn, self.embedder, llm, question)
         finally:
             conn.close()
-        md = self.query_one("#answer", Markdown)
-        self.call_from_thread(md.update, f"_Thinking with {self.cfg.llm}…_")
+        self.call_from_thread(md.update, f"_Thinking with {llm.name}…_")
         text, last = "", 0.0
         try:
             for piece in stream:
@@ -188,8 +199,8 @@ class BrainApp(App):
                 if time.time() - last > 0.1:  # throttle re-renders
                     self.call_from_thread(md.update, text)
                     last = time.time()
-        except Exception as e:
-            text += f"\n\n**Error:** {e}"
+        except LocalInferenceError as e:
+            text += f"\n\n**Answer unavailable.** {e}"
         if sources:
             text += "\n\n---\n**Sources**\n\n" + "\n".join(f"- {tag(r)}" for r in sources)
         self.call_from_thread(md.update, text)

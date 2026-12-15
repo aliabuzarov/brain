@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from . import config, db
 from .chunker import nfc
 from .extract import format_location
 from .models.embedder import Embedder
+from .models.ollama import LocalInferenceError
 
 RRF_K = 60
 POOL = 50  # candidates per retriever
@@ -182,13 +184,23 @@ def snippet(text: str, query: str, width: int = 220) -> tuple[str, list[tuple[in
 
 
 def search(conn: sqlite3.Connection, embedder: Embedder | None, query: str, k: int = 10,
-           filters: Filters | None = None) -> list[Result]:
+           filters: Filters | None = None, *,
+           on_inference_unavailable: Callable[[str], None] | None = None) -> list[Result]:
     filt = filters or Filters()
     query = nfc(query).strip()
     toks = tokens(query)
     rankings: dict[str, list[int]] = {}
     if embedder is not None:
-        rankings["vec"] = _vector(conn, db.pack(embedder.embed([query])[0]), filt)
+        try:
+            vector = embedder.embed([query])[0]
+            stored_dim = db.get_meta(conn, "dim")
+            if stored_dim is not None and stored_dim != str(len(vector)):
+                raise LocalInferenceError("Ollama returned an embedding dimension that differs from the index.")
+        except LocalInferenceError as e:
+            if on_inference_unavailable:
+                on_inference_unavailable(str(e))
+        else:
+            rankings["vec"] = _vector(conn, db.pack(vector), filt)
     weights = dict(WEIGHTS)
     for name, table, terms in (("fts", "chunks_fts", [f'"{t}"' for t in toks]),
                                ("tri", "chunks_tri", [f'"{_prefix(t)}"' for t in toks if len(t) >= 3])):
