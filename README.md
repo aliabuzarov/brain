@@ -111,8 +111,14 @@ If a scan would delete more than half of a folder's indexed files *and* more tha
 (`mass_delete_ratio`, `mass_delete_min`), those deletions are withheld until you run
 `brain index --allow-mass-delete`. The watcher follows the same rules.
 
-Exit codes: `0` ok · `1` error, or no search results · `3` a folder was unavailable and
-skipped (also `brain open` on such a folder) · `4` deletions withheld by the mass-deletion guard.
+**Search errors are never shown as "no results".** If one search index fails (word, trigram
+or vector), you get the other indexes' results plus a warning on stderr / in the TUI status
+line / as a Walker notification. If all of them fail, search stops with an error. A locked
+database is retried for up to 3 s first.
+
+Exit codes: `0` ok (including a search with no matches) · `1` error · `3` a folder was
+unavailable and skipped (also `brain open` on such a folder) · `4` deletions withheld by the
+mass-deletion guard · `5` a search index failed (`search`, `ask`).
 
 ## Config — `~/.config/brain/config.toml`
 

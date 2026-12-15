@@ -16,10 +16,11 @@ app = typer.Typer(help="Local, private semantic search over your own files.", no
 console = Console()
 err_console = Console(stderr=True)
 
-# Exit codes (documented in README): 1 = error / no results, 3 = a folder was unavailable and
-# skipped (its index kept), 4 = deletions withheld by the mass-deletion guard.
+# Exit codes (documented in README): 1 = error, 3 = a folder was unavailable and skipped (its
+# index kept), 4 = deletions withheld by the mass-deletion guard, 5 = a search index failed.
 EXIT_ROOT_SKIPPED = 3
 EXIT_MASS_DELETE_WITHHELD = 4
+EXIT_SEARCH_BACKEND = 5
 
 
 @app.callback()
@@ -153,6 +154,15 @@ def _keyword_only(reason: str) -> None:
     err_console.print(f"[yellow]Keyword search only. {reason}[/]")
 
 
+def _partial_results(error) -> None:
+    err_console.print(f"[yellow]Partial results — a search index failed: {error}[/]", soft_wrap=True)
+
+
+def _search_failed(error) -> typer.Exit:
+    err_console.print(f"[red]Search failed.[/] {error}", soft_wrap=True)
+    return typer.Exit(EXIT_SEARCH_BACKEND)
+
+
 def open_index(cfg: config_mod.Config, need_embedder: bool = True, *,
                on_inference_unavailable: Callable[[str], None] = _keyword_only):
     """(conn, embedder or None). Falls back to keyword-only search if Ollama is unavailable."""
@@ -203,14 +213,18 @@ def search(
     plain: bool = typer.Option(False, "--plain", help="One line per result (for dmenu/Walker)."),
 ) -> None:
     """Hybrid (semantic + keyword) search. Then `brain open N` opens result N."""
-    from .search import Filters, save_last
+    from .search import Filters, SearchBackendError, save_last
     from .search import search as do_search
 
     cfg = _cfg()
     conn, emb = open_index(cfg)
     filt = Filters(types=type_ or None, folder=folder.expanduser().resolve() if folder else None,
                    since=parse_since(since))
-    results = do_search(conn, emb, query, k=limit, filters=filt, on_inference_unavailable=_keyword_only)
+    try:
+        results = do_search(conn, emb, query, k=limit, filters=filt, on_inference_unavailable=_keyword_only,
+                            on_backend_warning=_partial_results)
+    except SearchBackendError as e:
+        raise _search_failed(e) from None
     save_last(results)
     if plain:
         for r in results:
@@ -218,7 +232,7 @@ def search(
         return
     if not results:
         console.print("[dim]No results.[/]")
-        raise typer.Exit(1)
+        return
     render_results(results)
 
 
@@ -270,7 +284,7 @@ def ask(
     from .models.ollama import LocalInferenceError
     from .rag import ask as do_ask
     from .rag import tag
-    from .search import save_last
+    from .search import SearchBackendError, save_last
 
     cfg = _cfg()
     try:
@@ -278,7 +292,7 @@ def ask(
         llm.verify()
         conn, emb = open_index(cfg)
         try:
-            sources, stream = do_ask(conn, emb, llm, question, k=k)
+            sources, stream = do_ask(conn, emb, llm, question, k=k, on_backend_warning=_partial_results)
         finally:
             conn.close()
         console.print(f"[dim]{llm.name} · {len(sources)} sources[/]\n")
@@ -287,6 +301,8 @@ def ask(
     except LocalInferenceError as e:
         err_console.print(f"[red]Answer unavailable.[/] {e}")
         raise typer.Exit(1) from None
+    except SearchBackendError as e:
+        raise _search_failed(e) from None
     except KeyboardInterrupt:
         return
     console.print()

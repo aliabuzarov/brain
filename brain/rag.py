@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from .extract import format_location
 from .models.embedder import Embedder
 from .models.llm import LLM
-from .search import Result, search, snippet
+from .search import Result, SearchBackendError, search, snippet
 
 K = 5
 EXCERPT = 1200  # chars per source; prompt processing dominates latency on CPU
@@ -54,9 +54,10 @@ def system_prompt(lang: str) -> str:
 
 
 def ask(conn: sqlite3.Connection, embedder: Embedder | None, llm: LLM, question: str,
-        k: int = K) -> tuple[list[Result], Iterator[str]]:
-    """Returns (sources, streamed answer)."""
-    results = search(conn, embedder, question, k=k)
+        k: int = K, on_backend_warning: Callable[[SearchBackendError], None] | None = None,
+        ) -> tuple[list[Result], Iterator[str]]:
+    """Returns (sources, streamed answer). Raises SearchBackendError like search()."""
+    results = search(conn, embedder, question, k=k, on_backend_warning=on_backend_warning)
     lang = language(question)
     if not results:
         return [], iter([NOT_FOUND[lang]])

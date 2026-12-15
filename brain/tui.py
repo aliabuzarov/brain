@@ -14,7 +14,7 @@ from textual.widgets.option_list import Option
 
 from . import config as config_mod
 from .opener import open_at
-from .search import Result, search
+from .search import Result, SearchBackendError, search
 
 DEBOUNCE = 0.25
 
@@ -109,14 +109,21 @@ class BrainApp(App):
         t = time.time()
         conn = db.connect(self.cfg.db_path)
         issues: list[str] = []
+        warnings: list[SearchBackendError] = []
         try:
-            results = search(conn, self.embedder, query, k=20, on_inference_unavailable=issues.append)
+            results = search(conn, self.embedder, query, k=20, on_inference_unavailable=issues.append,
+                             on_backend_warning=warnings.append)
+        except SearchBackendError as e:
+            self.call_from_thread(self.show_results, [], time.time() - t, seq, backend_issue=f"Search failed. {e}")
+            return
         finally:
             conn.close()
         issue = issues[0] if issues else self._embedding_issue
-        self.call_from_thread(self.show_results, results, time.time() - t, seq, issue)
+        backend = f"Partial results — a search index failed: {warnings[0]}" if warnings else None
+        self.call_from_thread(self.show_results, results, time.time() - t, seq, issue, backend)
 
-    def show_results(self, results: list[Result], took: float, seq: int, inference_issue: str | None = None) -> None:
+    def show_results(self, results: list[Result], took: float, seq: int, inference_issue: str | None = None,
+                     backend_issue: str | None = None) -> None:
         if seq != self._seq:
             return
         self.results = results
@@ -125,7 +132,9 @@ class BrainApp(App):
         ol.add_options([_option(i, r) for i, r in enumerate(results)])
         if results:
             ol.highlighted = 0
-        if inference_issue:
+        if backend_issue:
+            self.set_status(backend_issue)
+        elif inference_issue:
             self.set_status(f"Keyword search only. {inference_issue}")
         elif results:
             self.set_status(f"{len(results)} results · {took * 1000:.0f} ms · "
@@ -187,10 +196,16 @@ class BrainApp(App):
             self.call_from_thread(md.update, f"**Answer unavailable.** {e}")
             return
         conn = db.connect(self.cfg.db_path)
+        warnings: list[SearchBackendError] = []
         try:
-            sources, stream = ask(conn, self.embedder, llm, question)
+            sources, stream = ask(conn, self.embedder, llm, question, on_backend_warning=warnings.append)
+        except SearchBackendError as e:
+            self.call_from_thread(md.update, f"**Search failed.** {e}")
+            return
         finally:
             conn.close()
+        if warnings:
+            self.call_from_thread(self.set_status, f"Partial results — a search index failed: {warnings[0]}")
         self.call_from_thread(md.update, f"_Thinking with {llm.name}…_")
         text, last = "", 0.0
         try:

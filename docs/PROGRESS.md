@@ -6,8 +6,8 @@ A new session resumes at the first item that is not `done`.
 | # | Item | Severity | Status | Commit |
 |---|------|----------|--------|--------|
 | 0 | Commit Phase 1.1 + repo housekeeping | — | done | 5ebd37a |
-| 1 | R2: root-safe reconciliation | High | awaiting approval | |
-| 2 | R10: surface FTS errors | Med-high | todo | |
+| 1 | R2: root-safe reconciliation | High | done | bc4b12f |
+| 2 | R10: surface FTS errors | Med-high | awaiting approval | |
 | 3 | R3: exact page/slide/line locations | High | todo | |
 | 4 | R8: per-session result files | High | todo | |
 | 5 | R1: lexical-first, resumable embedding | High | todo | |
@@ -31,3 +31,5 @@ A new session resumes at the first item that is not `done`.
 
 - 2026-12-15 — Item 0: suite green (116 passed). Reports moved to `docs/reports/`, doc links updated. Committed as 5ebd37a; `docs/reports/` gitignored. Next: Item 1 (R2).
 - 2026-12-15 — Item 1: implemented + 12 regressions; suite 116 → 128 passed. Awaiting commit approval.
+- 2026-12-15 — Item 1: committed as bc4b12f. Next: Item 2 (R10).
+- 2026-12-15 — Item 2: implemented + 8 regressions; suite 128 → 136 passed. Awaiting commit approval.

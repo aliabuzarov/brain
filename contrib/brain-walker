@@ -3,10 +3,21 @@
 set -euo pipefail
 q=$(walker --dmenu --inputonly --placeholder "Search your notes…") || exit 0
 [[ -z ${q// } ]] && exit 0
-results=$(brain search --plain --limit 15 "$q" 2>/dev/null) || true
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+rc=0
+results=$(brain search --plain --limit 15 "$q" 2>"$err") || rc=$?
+if (( rc != 0 )); then  # e.g. 5 = a search index failed; never shown as "no results"
+  notify-send -u critical -a brain "brain search failed" "$(tail -n 1 "$err")"
+  exit "$rc"
+fi
+if [[ -s $err ]]; then  # partial results / keyword-only fallback
+  notify-send -a brain "brain" "$(tail -n 1 "$err")"
+fi
 if [[ -z $results ]]; then
   notify-send -a brain "brain" "No results for: $q"
   exit 0
 fi
 i=$(printf '%s\n' "$results" | walker --dmenu --index --placeholder "$q") || exit 0
+rm -f "$err"
 [[ -n $i ]] && exec brain open $((i + 1))

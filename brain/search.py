@@ -20,6 +20,16 @@ from .models.ollama import LocalInferenceError
 RRF_K = 60
 POOL = 50  # candidates per retriever
 WEIGHTS = {"vec": 1.0, "fts": 1.0, "tri": 0.5}
+BUSY_TIMEOUT_MS = 3000  # a locked DB is retried by SQLite for this long, then reported
+BACKENDS = {"vec": "vector", "fts": "word (FTS5 unicode61)", "tri": "trigram (FTS5)", "rows": "chunk store"}
+
+
+class SearchBackendError(Exception):
+    """One or more retrieval backends failed. `failures` maps backend key (see BACKENDS) to the cause."""
+
+    def __init__(self, failures: dict[str, Exception]):
+        self.failures = failures
+        super().__init__("; ".join(f"{BACKENDS[k]} index: {e}" for k, e in failures.items()))
 
 
 @dataclass
@@ -108,13 +118,10 @@ def _fts(conn, table: str, match: str, filt: Filters) -> list[int]:
         return []
     where, args = filt.sql()
     extra = f" AND rowid IN (SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE {where})" if where else ""
-    try:
-        rows = conn.execute(
-            f"SELECT rowid FROM {table} WHERE {table} MATCH ?{extra} "
-            f"ORDER BY bm25({table}, 1.0, 2.0, 3.0) LIMIT ?", [match, *args, POOL])
-        return [r[0] for r in rows]
-    except sqlite3.OperationalError:
-        return []
+    rows = conn.execute(
+        f"SELECT rowid FROM {table} WHERE {table} MATCH ?{extra} "
+        f"ORDER BY bm25({table}, 1.0, 2.0, 3.0) LIMIT ?", [match, *args, POOL])
+    return [r[0] for r in rows]
 
 
 def _keyword(conn, table: str, terms: list[str], filt: Filters) -> tuple[list[int], float]:
@@ -185,11 +192,25 @@ def snippet(text: str, query: str, width: int = 220) -> tuple[str, list[tuple[in
 
 def search(conn: sqlite3.Connection, embedder: Embedder | None, query: str, k: int = 10,
            filters: Filters | None = None, *,
-           on_inference_unavailable: Callable[[str], None] | None = None) -> list[Result]:
+           on_inference_unavailable: Callable[[str], None] | None = None,
+           on_backend_warning: Callable[[SearchBackendError], None] | None = None) -> list[Result]:
+    """Hybrid search. If every backend that ran failed, raises SearchBackendError. If only some
+    failed, returns the others' results and reports the failure to `on_backend_warning`
+    (raises instead when no handler is given: failures are never silent)."""
+    old_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_MS)}")
+    try:
+        return _search(conn, embedder, query, k, filters, on_inference_unavailable, on_backend_warning)
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(old_timeout)}")
+
+
+def _search(conn, embedder, query, k, filters, on_inference_unavailable, on_backend_warning) -> list[Result]:
     filt = filters or Filters()
     query = nfc(query).strip()
     toks = tokens(query)
     rankings: dict[str, list[int]] = {}
+    failures: dict[str, Exception] = {}
     if embedder is not None:
         try:
             vector = embedder.embed([query])[0]
@@ -200,19 +221,36 @@ def search(conn: sqlite3.Connection, embedder: Embedder | None, query: str, k: i
             if on_inference_unavailable:
                 on_inference_unavailable(str(e))
         else:
-            rankings["vec"] = _vector(conn, db.pack(vector), filt)
+            try:
+                rankings["vec"] = _vector(conn, db.pack(vector), filt)
+            except sqlite3.DatabaseError as e:
+                failures["vec"] = e
     weights = dict(WEIGHTS)
     for name, table, terms in (("fts", "chunks_fts", [f'"{t}"' for t in toks]),
                                ("tri", "chunks_tri", [f'"{_prefix(t)}"' for t in toks if len(t) >= 3])):
-        rankings[name], strength = _keyword(conn, table, terms, filt)
+        if not terms:
+            continue
+        try:
+            rankings[name], strength = _keyword(conn, table, terms, filt)
+        except sqlite3.DatabaseError as e:
+            failures[name] = e
+            continue
         weights[name] *= strength
+    if failures:
+        err = SearchBackendError(failures)
+        if not rankings or on_backend_warning is None:
+            raise err
+        on_backend_warning(err)
     scores = rrf(rankings, weights)
     if not scores:
         return []
     ids = sorted(scores, key=scores.__getitem__, reverse=True)
-    rows = {r["id"]: r for r in conn.execute(
-        f'SELECT c.id, c.kind, c.start, c."end", c.heading, c.text, c.hash, c.marks, f.path, f.type '
-        f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({','.join('?' * len(ids))})", ids)}
+    try:
+        rows = {r["id"]: r for r in conn.execute(
+            f'SELECT c.id, c.kind, c.start, c."end", c.heading, c.text, c.hash, c.marks, f.path, f.type '
+            f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({','.join('?' * len(ids))})", ids)}
+    except sqlite3.DatabaseError as e:
+        raise SearchBackendError({"rows": e}) from e
     out: list[Result] = []
     seen: set = set()
     for cid in ids:
