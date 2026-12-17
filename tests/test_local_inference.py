@@ -328,7 +328,7 @@ def test_reindex_blocks_before_touching_existing_database(indexed_notes, ollama)
     assert ollama.paths == ["/api/status"]
 
 
-def test_watcher_retries_blocked_reconcile_without_replacing_existing_rows(indexed_notes, caplog, ollama):
+def test_watcher_blocked_embedding_indexes_lexically_and_retries(indexed_notes, caplog, ollama):
     class StopAfterRetry:
         def __init__(self):
             self.waits = []
@@ -344,8 +344,9 @@ def test_watcher_retries_blocked_reconcile_without_replacing_existing_rows(index
     assert stop.waits == [1.0, 30, 1.0]
     assert "cloud features are enabled" in caplog.text and "will retry" in caplog.text
     assert ollama.paths == ["/api/status"]
-    with closing(db.connect(indexed_notes.db_path)) as conn:
-        assert DOCUMENT in conn.execute("SELECT text FROM chunks").fetchone()[0]
+    with closing(db.connect(indexed_notes.db_path)) as conn:  # R1: the edit is keyword-searchable, unembedded
+        assert conn.execute("SELECT text FROM chunks").fetchone()[0] == "New synthetic document"
+        assert db.pending_count(conn) == 1
 
 
 def test_tui_keyword_and_ask_fail_closed_with_redacted_diagnostics(indexed_notes, ollama, monkeypatch):

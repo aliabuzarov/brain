@@ -20,6 +20,7 @@ from watchdog.observers import Observer
 from . import db, indexer, power
 from .config import Config
 from .models.embedder import Embedder, OllamaEmbedder
+from .models.ollama import LocalInferenceError
 
 DEBOUNCE = 5.0
 log = logging.getLogger("brain.watch")
@@ -107,16 +108,21 @@ def expand(conn, cfg: Config, files: set[Path], dirs: set[Path]) -> list[Path]:
 
 
 def index_batch(cfg: Config, embedder: Embedder, paths: list[Path] | None) -> indexer.Stats:
-    """paths=None → full reconcile of all folders."""
+    """paths=None → full reconcile of all folders; [] → only retry pending embeddings.
+    Lexical indexing always runs; if Ollama is unavailable, stats.embed_error is set."""
     stats = indexer.Stats()
     with indexer.Lock():
-        if isinstance(embedder, OllamaEmbedder):
-            embedder.verify()
+        emb: Embedder | None = embedder
+        try:
+            if isinstance(embedder, OllamaEmbedder):
+                embedder.verify()
+        except LocalInferenceError as e:
+            emb, stats.embed_error = None, str(e)
         conn = db.connect(cfg.db_path)
         try:
-            indexer.check_embedder(conn, embedder)
-            jobs = indexer.plan(conn, cfg, stats, paths=paths)
-            indexer.store(conn, embedder, jobs, stats)
+            if emb is not None:
+                indexer.check_embedder(conn, emb)
+            indexer.index(conn, cfg, emb, stats, paths=paths)
         finally:
             conn.close()
     return stats
@@ -134,6 +140,15 @@ def _warn_roots(s: indexer.Stats) -> None:
     for root, n in s.withheld.items():
         log.warning("%s: %d deletions withheld (mass-deletion guard) — run `brain index --allow-mass-delete` "
                     "if intended", root, n)
+
+
+def _embedding_failed(s: indexer.Stats, stop: threading.Event) -> bool:
+    """Log a pending-embedding failure and back off. True if the pending chunks need a retry."""
+    if s.embed_error is None:
+        return False
+    log.warning("%s — %d chunks pending embedding (keyword search works) — will retry", s.embed_error, s.pending)
+    stop.wait(30)
+    return True
 
 
 def _recursive(cfg: Config) -> bool:
@@ -158,6 +173,7 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
         log.warning("no index yet — run `brain index` once; watching for new changes meanwhile")
 
     waiting_for_ac = False
+    retry_embed = False
     try:
         while not stop.wait(1.0):
             if not cfg.index_on_battery and not power.on_ac_power():
@@ -178,9 +194,15 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
                     log.info("reconcile: %s", _summary(stats))
                     _warn_roots(stats)
                     pending_full = False
+                    retry_embed = _embedding_failed(stats, stop)
                     continue
                 batch = collector.take()
                 if batch is None:
+                    if retry_embed:  # no new events: just retry the pending embeddings
+                        stats = index_batch(cfg, embedder, [])
+                        if stats.chunks_embedded:
+                            log.info("embedded %d pending chunk(s)", stats.chunks_embedded)
+                        retry_embed = _embedding_failed(stats, stop)
                     continue
                 conn = db.connect(cfg.db_path)
                 paths = expand(conn, cfg, *batch)
@@ -191,6 +213,7 @@ def run(cfg: Config, embedder: Embedder, stop: threading.Event | None = None) ->
                     _warn_roots(stats)
                     for p, err in stats.failed:
                         log.warning("skipped %s: %s", p, err)
+                    retry_embed = _embedding_failed(stats, stop)
             except indexer.EmbedderChanged:
                 log.warning("index embedder differs from the configured embedder — run `brain index`")
                 if batch:

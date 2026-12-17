@@ -112,6 +112,22 @@ def ensure_vec_table(conn: sqlite3.Connection, embedder: str, dim: int) -> None:
     set_meta(conn, "dim", str(dim))
 
 
+def pending_chunks(conn: sqlite3.Connection, after: int, limit: int) -> list[sqlite3.Row]:
+    """Chunks without a vector, in id order, with id > `after` (a cursor, so each pass is linear)."""
+    # NOT IN materialises vec0's rowids once (~2 ms / 5k chunks); a correlated NOT EXISTS does one slow
+    # vec0 point lookup per chunk (~1 s / 5k chunks).
+    missing = " AND c.id NOT IN (SELECT rowid FROM chunks_vec)" if has_vec_table(conn) else ""
+    return conn.execute(f"SELECT c.id, c.heading, c.text, c.hash FROM chunks c WHERE c.id > ?{missing} "
+                        f"ORDER BY c.id LIMIT ?", (after, limit)).fetchall()
+
+
+def pending_count(conn: sqlite3.Connection) -> int:
+    """Chunks that are keyword-searchable but have no vector yet."""
+    if not has_vec_table(conn):
+        return conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    return conn.execute("SELECT count(*) FROM chunks WHERE id NOT IN (SELECT rowid FROM chunks_vec)").fetchone()[0]
+
+
 def reset(conn: sqlite3.Connection) -> None:
     """Drop all indexed data (used when the embedder changes)."""
     conn.execute("DROP TABLE IF EXISTS chunks_vec")

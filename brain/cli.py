@@ -17,10 +17,12 @@ console = Console()
 err_console = Console(stderr=True)
 
 # Exit codes (documented in README): 1 = error, 3 = a folder was unavailable and skipped (its
-# index kept), 4 = deletions withheld by the mass-deletion guard, 5 = a search index failed.
+# index kept), 4 = deletions withheld by the mass-deletion guard, 5 = a search index failed,
+# 6 = indexed for keyword search but some chunks are still pending embedding.
 EXIT_ROOT_SKIPPED = 3
 EXIT_MASS_DELETE_WITHHELD = 4
 EXIT_SEARCH_BACKEND = 5
+EXIT_EMBEDDING_PENDING = 6
 
 
 @app.callback()
@@ -58,7 +60,8 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
           allow_mass_delete: bool = typer.Option(
               False, "--allow-mass-delete", help="Apply deletions even if a folder loses most of its files.")
           ) -> None:
-    """Index configured folders (incremental: only new/changed files are embedded)."""
+    """Index configured folders (incremental). Files become keyword-searchable first, then embedded;
+    if Ollama is unavailable, embedding is left pending for the next run."""
     from rich.progress import (BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn,
                                TimeElapsedColumn, TimeRemainingColumn)
 
@@ -67,12 +70,17 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
     from .models.ollama import LocalInferenceError
 
     cfg = _cfg()
+    emb, emb_error = None, None
     try:
         emb = make_embedder(cfg)
         emb.verify()
     except LocalInferenceError as e:
-        err_console.print(f"[red]Indexing blocked.[/] {e}")
-        raise typer.Exit(1) from None
+        if reindex:  # rebuilding drops the index first (until it is made atomic): never without embeddings
+            err_console.print(f"[red]Indexing blocked.[/] {e}")
+            raise typer.Exit(1) from None
+        emb, emb_error = None, str(e)
+        err_console.print(f"[yellow]Embedding unavailable — indexing for keyword search only.[/] {e}",
+                          soft_wrap=True)
     if not cfg.folders:
         _ask_folders(cfg)
     indexer.low_priority()
@@ -84,7 +92,8 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
         if reindex:
             db.reset(conn)
         try:
-            indexer.check_embedder(conn, emb)
+            if emb is not None:
+                indexer.check_embedder(conn, emb)
         except indexer.EmbedderChanged:
             if not typer.confirm("Embedder changed. Rebuild the whole index?"):
                 raise typer.Exit(1)
@@ -98,14 +107,14 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
             jobs = indexer.plan(conn, cfg, stats, allow_mass_delete=allow_mass_delete,
                                 on_extract=lambda p: prog.update(scan, description=f"Extracting {p.name[:40]}"))
             prog.update(scan, description=f"Scanned {stats.scanned} files", total=1, completed=1)
-            total = sum(len(j.chunks) for j in jobs)
-            if jobs:
-                task = prog.add_task(f"Embedding {len(jobs)} files", total=total)
+            indexer.write_lexical(conn, jobs, stats)
+            stats.pending = db.pending_count(conn)
+            if emb is not None and stats.pending:
+                task = prog.add_task(f"Embedding {stats.pending} chunks", total=stats.pending)
                 try:
-                    indexer.store(conn, emb, jobs, stats, progress=lambda n: prog.advance(task, n))
+                    indexer.embed_pending(conn, emb, stats, progress=lambda n: prog.advance(task, n))
                 except LocalInferenceError as e:
-                    err_console.print(f"[red]Indexing stopped.[/] {e}")
-                    raise typer.Exit(1) from None
+                    emb_error = str(e)
 
     console.print(
         f"[green]Done.[/] {stats.added} added, {stats.updated} updated, {stats.renamed} renamed, "
@@ -127,10 +136,16 @@ def index(reindex: bool = typer.Option(False, "--reindex", help="Drop the index 
         console.print(f"[yellow]⚠ {root}: {n} deletions withheld (more than "
                       f"{cfg.mass_delete_ratio:.0%} of its files) — rerun with --allow-mass-delete if intended[/]",
                       soft_wrap=True)
+    if stats.pending:
+        console.print(f"[yellow]⚠ {stats.pending} chunks pending embedding[/] ({emb_error or 'embedding stopped'}). "
+                      "They are keyword-searchable; run `brain index` again when Ollama is available.",
+                      soft_wrap=True)
     if skipped:
         raise typer.Exit(EXIT_ROOT_SKIPPED)
     if stats.withheld:
         raise typer.Exit(EXIT_MASS_DELETE_WITHHELD)
+    if stats.pending:
+        raise typer.Exit(EXIT_EMBEDDING_PENDING)
 
 
 def parse_since(value: str | None) -> float | None:
@@ -377,7 +392,8 @@ def status() -> None:
     t.add_row("[bold]folders[/]", "\n".join(lines) or "[yellow]none[/]")
     t.add_row("[bold]files[/]", f"{sum(c for _, c in by_type)}  ("
               + ", ".join(f"{c} {ty}" for ty, c in by_type) + ")")
-    t.add_row("[bold]chunks[/]", str(n_chunks))
+    pending = db.pending_count(conn)
+    t.add_row("[bold]chunks[/]", str(n_chunks) + (f"  [yellow]({pending} pending embedding)[/]" if pending else ""))
     if empty or failed:
         t.add_row("[bold]no text[/]", f"{empty} files without extractable text (scans?), {failed} failed")
     t.add_row("[bold]last index[/]", time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) if last else "never")

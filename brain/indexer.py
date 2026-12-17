@@ -1,7 +1,12 @@
-"""Incremental indexing: scan → diff by (mtime,size) then content hash → extract → chunk → embed.
+"""Incremental indexing: scan → diff by (mtime,size) then content hash → extract → chunk →
+lexical write → embed.
 
 Files are only read. Renames are detected by content hash (the row is moved, nothing
 re-embedded), and chunk embeddings are reused by chunk hash (edits, duplicate copies).
+
+Lexical first: phase A writes each file's row, chunks and both FTS indexes in one transaction,
+so it is keyword-searchable at once. Phase B embeds chunks without a vector in batches that
+commit on their own; if Ollama is unavailable they stay pending and the next run retries them.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from .chunker import CHUNKER_VERSION, Chunk, chunk
 from .config import Config
 from .extract import extract, file_type
 from .models.embedder import Embedder
+from .models.ollama import LocalInferenceError
 
 BATCH = 16
 
@@ -57,6 +63,8 @@ class Stats:
     chunks_reused: int = 0
     roots: dict[Path, RootScan] = field(default_factory=dict)
     withheld: dict[Path, int] = field(default_factory=dict)  # root -> deletions blocked by the guard
+    pending: int = 0  # chunks still without a vector after this run
+    embed_error: str | None = None  # why embedding stopped (Ollama unavailable), if it did
 
 
 def low_priority() -> None:
@@ -346,25 +354,11 @@ def _rename_names(conn: sqlite3.Connection, file_id: int, new_path: Path) -> Non
                          (r["id"], db.fold(r["text"]), db.fold(r["heading"] or ""), name))
 
 
-def store(conn: sqlite3.Connection, embedder: Embedder, jobs: list[Job], stats: Stats,
-          progress: Callable[[int], None] | None = None) -> None:
-    """Embed and write each job; one transaction per file so an interrupt loses at most one file."""
+def write_lexical(conn: sqlite3.Connection, jobs: list[Job], stats: Stats) -> None:
+    """Phase A: one transaction per file (row, chunks, both FTS indexes). Vectors whose chunk text
+    is unchanged are reused by chunk hash; everything else is left pending for embed_pending()."""
     for job in jobs:
-        vectors = _cached_vectors(conn, list({c.hash for c in job.chunks}))
-        todo = [c for c in job.chunks if c.hash not in vectors]
-        for i in range(0, len(todo), BATCH):
-            batch = todo[i:i + BATCH]
-            for c, v in zip(batch, embedder.embed([c.embed_text for c in batch])):
-                vectors[c.hash] = db.pack(v)
-            if i == 0 and not db.has_vec_table(conn):
-                db.ensure_vec_table(conn, embedder.name, embedder.dim)
-            if progress:
-                progress(len(batch))
-        stats.chunks_embedded += len(todo)
-        stats.chunks_reused += len(job.chunks) - len(todo)
-        if progress and len(job.chunks) > len(todo):
-            progress(len(job.chunks) - len(todo))
-
+        vectors = _cached_vectors(conn, list({c.hash for c in job.chunks}))  # before the old chunks go
         if job.file_id is not None:
             db.delete_chunks(conn, job.file_id)
             conn.execute("UPDATE files SET hash=?, mtime=?, size=?, indexed_at=?, error=?, chunker_version=? "
@@ -388,8 +382,61 @@ def store(conn: sqlite3.Connection, embedder: Embedder, jobs: list[Job], stats: 
             row = (cid, db.fold(c.text), db.fold(c.heading or ""), name)
             conn.execute("INSERT INTO chunks_fts(rowid, text, heading, name) VALUES(?,?,?,?)", row)
             conn.execute("INSERT INTO chunks_tri(rowid, text, heading, name) VALUES(?,?,?,?)", row)
-            conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?, ?)", (cid, vectors[c.hash]))
+            if c.hash in vectors:
+                conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?, ?)", (cid, vectors[c.hash]))
+                stats.chunks_reused += 1
         conn.commit()
     db.set_meta(conn, "last_index", str(time.time()))
     db.set_meta(conn, "chunker_version", str(CHUNKER_VERSION))
     conn.commit()
+
+
+def embed_pending(conn: sqlite3.Connection, embedder: Embedder, stats: Stats,
+                  progress: Callable[[int], None] | None = None) -> None:
+    """Phase B: embed chunks without a vector, BATCH at a time; each batch commits on its own, so an
+    interrupt loses at most one batch. Raises LocalInferenceError if Ollama fails (rest stays pending)."""
+    after = 0
+    try:
+        while rows := db.pending_chunks(conn, after, BATCH):
+            after = rows[-1]["id"]
+            vectors = _cached_vectors(conn, list({r["hash"] for r in rows}))
+            todo = {r["hash"]: r for r in rows if r["hash"] not in vectors}  # one call per distinct text
+            if todo:
+                texts = [f"{r['heading']}\n{r['text']}" if r["heading"] else r["text"] for r in todo.values()]
+                for h, v in zip(todo, embedder.embed(texts), strict=True):
+                    vectors[h] = db.pack(v)
+                if not db.has_vec_table(conn):
+                    db.ensure_vec_table(conn, embedder.name, embedder.dim)
+            for r in rows:
+                conn.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES(?, ?)", (r["id"], vectors[r["hash"]]))
+            conn.commit()
+            stats.chunks_embedded += len(todo)
+            stats.chunks_reused += len(rows) - len(todo)
+            if progress:
+                progress(len(rows))
+    except BaseException:
+        conn.rollback()  # drop the unfinished batch
+        raise
+    finally:
+        stats.pending = db.pending_count(conn)
+
+
+def store(conn: sqlite3.Connection, embedder: Embedder, jobs: list[Job], stats: Stats,
+          progress: Callable[[int], None] | None = None) -> None:
+    """Phase A then phase B; embedding errors propagate (see index() for the tolerant variant)."""
+    write_lexical(conn, jobs, stats)
+    embed_pending(conn, embedder, stats, progress)
+
+
+def index(conn: sqlite3.Connection, cfg: Config, embedder: Embedder | None, stats: Stats,
+          paths: list[Path] | None = None, allow_mass_delete: bool = False) -> None:
+    """plan → phase A → phase B. With no embedder, or if Ollama fails, the run still completes
+    lexically and records stats.pending / stats.embed_error."""
+    write_lexical(conn, plan(conn, cfg, stats, paths=paths, allow_mass_delete=allow_mass_delete), stats)
+    if embedder is None:
+        stats.pending = db.pending_count(conn)
+        return
+    try:
+        embed_pending(conn, embedder, stats)
+    except LocalInferenceError as e:
+        stats.embed_error = str(e)

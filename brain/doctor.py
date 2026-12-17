@@ -34,6 +34,10 @@ def run(cfg: Config) -> list[tuple[str, str, str]]:
                         state = indexer.root_record(conn, f).get("status", indexer.ROOT_OK)
                     if state in (indexer.ROOT_UNMOUNTED, indexer.ROOT_PARTIAL):
                         add(WARN, "folder", f"{f}: {state} at last check — skipped by indexing, index preserved")
+                pending = db.pending_count(conn)
+                add(WARN if pending else OK, "embeddings",
+                    f"{pending} chunks pending embedding (keyword-searchable) — run `brain index` when Ollama "
+                    "is available" if pending else "every chunk has a vector")
             finally:
                 conn.close()
     else:

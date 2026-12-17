@@ -9,8 +9,8 @@ A new session resumes at the first item that is not `done`.
 | 1 | R2: root-safe reconciliation | High | done | bc4b12f |
 | 2 | R10: surface FTS errors | Med-high | done | 05da131 |
 | 3 | R3: exact page/slide/line locations | High | done | 31da922 |
-| 4 | R8: per-session result files | High | awaiting approval | |
-| 5 | R1: lexical-first, resumable embedding | High | todo | |
+| 4 | R8: per-session result files | High | done | 0c434f9 |
+| 5 | R1: lexical-first, resumable embedding | High | awaiting approval | |
 | 6 | Atomic `--reindex` | High | todo | |
 | 7 | R5: embedding fingerprints | Med | todo | |
 | 8 | R9: OCR / extraction settings invalidate | Med | todo | |
@@ -40,3 +40,5 @@ A new session resumes at the first item that is not `done`.
 - 2026-12-15 — Item 3: implemented + 12 regressions; suite 136 → 148 passed. Awaiting commit approval.
 - 2026-12-15 — Item 3: committed as 31da922. Owner to run the real-index rebuild. Next: Item 4 (R8).
 - 2026-12-15 — Item 4: implemented + 6 regressions; suite 148 → 154 passed. Awaiting commit approval.
+- 2026-12-15 — Item 4: committed as 0c434f9. Next: Item 5 (R1).
+- 2026-12-15 — Item 5: implemented + 5 regressions (1 Phase 1.1 test updated by design); suite 154 → 159 passed. Awaiting commit approval.

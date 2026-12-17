@@ -118,7 +118,13 @@ database is retried for up to 3 s first.
 
 Exit codes: `0` ok (including a search with no matches) · `1` error · `3` a folder was
 unavailable and skipped (also `brain open` on such a folder) · `4` deletions withheld by the
-mass-deletion guard · `5` a search index failed (`search`, `ask`).
+mass-deletion guard · `5` a search index failed (`search`, `ask`) · `6` indexed for keyword
+search, but some chunks are still pending embedding.
+
+**Keyword search never waits for embeddings.** `brain index` first makes new and edited files
+keyword-searchable, then embeds them in small batches. If Ollama is down (or stops midway),
+the rest stay *pending*: `brain status` and `brain doctor` show how many, and the next
+`brain index` or watcher pass embeds only those. Interrupting loses at most one batch.
 
 ## Config — `~/.config/brain/config.toml`
 
